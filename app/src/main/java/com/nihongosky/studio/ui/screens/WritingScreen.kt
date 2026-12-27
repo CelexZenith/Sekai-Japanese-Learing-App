@@ -1,0 +1,469 @@
+package com.nihongosky.studio.ui.screens
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.nihongosky.studio.data.*
+import com.nihongosky.studio.theme.LocalStudioPalette
+import com.nihongosky.studio.theme.NotoSansJp
+import com.nihongosky.studio.theme.NotoSerifJp
+import com.nihongosky.studio.ui.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun WritingScreen(
+    repo: StudyRepository,
+    store: ProgressStore,
+    initialChar: String,
+    onSpeak: (String) -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val p = LocalStudioPalette.current
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    val initGroup = remember(initialChar) {
+        val c = initialChar.firstOrNull() ?: '本'
+        when {
+            c.code in 0x3040..0x309F -> "hira"
+            c.code in 0x30A0..0x30FF -> "kata"
+            else -> "kanji"
+        }
+    }
+    var group by remember { mutableStateOf(initGroup) }
+    val chars = remember(group, repo.loaded) { repo.strokeChars(group) }
+    var currentChar by remember(initialChar) { mutableStateOf(if (repo.strokesMap.containsKey(initialChar)) initialChar else "本") }
+    var mode by remember { mutableStateOf("trace") }
+    var showPicker by remember { mutableStateOf(false) }
+    var showHintStroke by remember { mutableStateOf(false) }
+
+    // Drill & Audio Slot Quiz queues
+    var drillMode by remember { mutableStateOf("") } // "" | "blank" | "audio"
+    var drillQueue by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var drillIdx by remember { mutableIntStateOf(0) }
+    var drillSubIdx by remember { mutableIntStateOf(0) }
+
+    val glyph = repo.strokesMap[currentChar] ?: repo.strokesMap["本"]
+    val totalStrokes = glyph?.strokes?.size ?: 0
+    var doneCount by remember(currentChar, mode) { mutableIntStateOf(0) }
+    var mistakes by remember(currentChar, mode) { mutableIntStateOf(0) }
+    var rowMisses by remember(currentChar, mode) { mutableIntStateOf(0) }
+    var livePoints by remember(currentChar) { mutableStateOf<List<Offset>>(emptyList()) }
+    var badFlash by remember(currentChar) { mutableStateOf<List<Offset>>(emptyList()) }
+    var statusMsg by remember(currentChar, mode) {
+        mutableStateOf(
+            when (mode) {
+                "watch" -> "Watch radical-colored strokes, then switch to Trace!"
+                "blank" -> "Draw from memory — auto-reveals after 3 misses."
+                else -> "Stroke 1 of $totalStrokes · Start at the red dot"
+            }
+        )
+    }
+
+    val animProgress = remember { Animatable(0f) }
+    var animStrokeIdx by remember { mutableIntStateOf(-1) }
+    var playTrigger by remember { mutableIntStateOf(0) }
+
+    val componentColors = remember(repo.loaded) {
+        repo.strokeColorsHex.mapNotNull { runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull() }
+            .ifEmpty { listOf(Color(0xFF6FA8FF), Color(0xFF38C998), Color(0xFFF4A5C0), Color(0xFFF5B74C)) }
+    }
+
+    LaunchedEffect(initialChar) {
+        if (repo.strokesMap.containsKey(initialChar)) {
+            currentChar = initialChar
+            group = initGroup
+        }
+    }
+
+    LaunchedEffect(currentChar, mode, playTrigger, store.writeSpeed) {
+        if ((mode == "watch" || playTrigger > 0) && glyph != null) {
+            doneCount = 0
+            val dur = (480f / store.writeSpeed.coerceAtLeast(0.5f)).toInt().coerceIn(180, 1200)
+            for (i in glyph.strokes.indices) {
+                animStrokeIdx = i
+                animProgress.snapTo(0f)
+                animProgress.animateTo(1f, tween(dur, easing = LinearEasing))
+                doneCount = i + 1
+                delay(100)
+            }
+            animStrokeIdx = -1
+            statusMsg = "Done! Switch to Trace → Hint → Blank."
+        }
+    }
+
+    val kjInfo = repo.kanjiMap[currentChar]
+    val recall = store.writeBoxMap[currentChar]
+    val smallDesc = repo.smallKanaDesc[currentChar]
+    val exampleWords = remember(currentChar, repo.loaded) { repo.exampleWordsForChar(currentChar) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 4.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SegmentedPills(
+            options = listOf("watch" to "Watch", "trace" to "Trace", "hint" to "Hint", "blank" to "Blank"),
+            selectedId = mode,
+            onSelect = {
+                drillMode = ""
+                mode = it
+                doneCount = 0
+                showHintStroke = false
+                if (it == "watch") playTrigger++
+            },
+        )
+
+        // Audio-to-Writing Slot Quiz / Blank Drill Banner
+        if (drillMode.isNotEmpty() && drillQueue.isNotEmpty()) {
+            val (word, gloss) = drillQueue[drillIdx]
+            val slotView = word.mapIndexed { i, _ -> if (i == drillSubIdx) "?" else if (i < drillSubIdx) word[i] else "□" }.joinToString(" ")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.sakura.copy(alpha = 0.14f))
+                    .border(1.dp, p.sakura.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .clickable { onSpeak(word) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (drillMode == "audio") "AUDIO SLOT ${drillIdx + 1}/${drillQueue.size}  ·  [ $slotView ]" else "10-CHAR DRILL ${drillIdx + 1}/${drillQueue.size}",
+                        fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.sakura,
+                    )
+                    Text("“$gloss” — tap to replay audio", fontFamily = NotoSansJp, fontSize = 13.5.sp, color = p.textPrimary)
+                }
+                StatusPill("Exit", onClick = { drillMode = "" })
+            }
+        }
+
+        // Character Summary Card + Spaced-Recall Mastery Box
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(p.bgCard)
+                .border(1.dp, p.borderSubtle, RoundedCornerShape(16.dp))
+                .clickable { onSpeak(currentChar) }
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = if (drillMode.isNotEmpty()) "?" else currentChar,
+                fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 30.sp, color = p.textPrimary,
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = kjInfo?.meaning ?: repo.toRomaji(currentChar),
+                    fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary,
+                )
+                Text(
+                    text = smallDesc ?: if (kjInfo != null) "${kjInfo.on.ifEmpty { "-" }} / ${kjInfo.kun.ifEmpty { "-" }} · $totalStrokes str" else "${repo.toRomaji(currentChar)} · $totalStrokes str",
+                    fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary,
+                )
+            }
+            val boxLabel = when {
+                (recall?.cleans ?: 0) >= 3 -> "Mastered"
+                (recall?.box ?: 0) > 0 -> "Box ${recall?.box}"
+                else -> "New"
+            }
+            StatusPill(boxLabel, textColor = if ((recall?.cleans ?: 0) >= 3) p.gold else p.jade)
+            StatusPill("Pick ▾", textColor = p.accent, onClick = { showPicker = true })
+        }
+
+        // Unobstructed Square KanjiVG Interactive Canvas
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(24.dp))
+                .background(p.bgCard)
+                .border(1.5.dp, p.borderStrong, RoundedCornerShape(24.dp))
+                .pointerInput(currentChar, mode, doneCount, totalStrokes, drillMode) {
+                    if (glyph == null || totalStrokes == 0) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { start -> badFlash = emptyList(); livePoints = listOf(start) },
+                        onDrag = { change, _ -> change.consume(); livePoints = livePoints + change.position },
+                        onDragEnd = {
+                            if (doneCount < totalStrokes && livePoints.size >= 3) {
+                                val padPx = 12.dp.toPx()
+                                val inner = (size.width - padPx * 2).coerceAtLeast(1f)
+                                val adj = livePoints.map { Offset(it.x - padPx, it.y - padPx) }
+                                val verdict = StrokeGrader.judge(adj, inner, glyph.strokes, doneCount, strictReversal = false)
+                                if (verdict == StrokeVerdict.OK) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    doneCount++; rowMisses = 0; showHintStroke = false
+                                    if (doneCount >= totalStrokes) {
+                                        store.recordWriteSession(currentChar, mistakes)
+                                        onToast("$currentChar complete ($mistakes misses) · +${if (mistakes <= 1) 12 else 5} XP")
+                                        statusMsg = "Clean! Box updated."
+                                        if (drillMode.isNotEmpty() && drillQueue.isNotEmpty()) {
+                                            val w = drillQueue[drillIdx].first
+                                            if (drillSubIdx + 1 < w.length) {
+                                                drillSubIdx++
+                                                currentChar = w[drillSubIdx].toString()
+                                            } else if (drillIdx + 1 < drillQueue.size) {
+                                                drillIdx++; drillSubIdx = 0
+                                                currentChar = drillQueue[drillIdx].first[0].toString()
+                                                onSpeak(drillQueue[drillIdx].first)
+                                            } else {
+                                                drillMode = ""
+                                                onToast("Drill complete!")
+                                            }
+                                        }
+                                    } else {
+                                        statusMsg = StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
+                                    }
+                                } else {
+                                    mistakes++; rowMisses++; badFlash = livePoints
+                                    statusMsg = if (rowMisses >= 3) {
+                                        doneCount++; rowMisses = 0
+                                        "Auto-revealed after 3 misses — keep going!"
+                                    } else StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
+                                    scope.launch { delay(380); badFlash = emptyList() }
+                                }
+                            }
+                            livePoints = emptyList()
+                        },
+                        onDragCancel = { livePoints = emptyList() },
+                    )
+                },
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                val scale = size.width / 109f
+                val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 10f))
+                drawLine(p.borderSubtle, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), 1.4.dp.toPx(), pathEffect = dash)
+                drawLine(p.borderSubtle, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 1.4.dp.toPx(), pathEffect = dash)
+
+                val strokeBase = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val strokes = glyph?.strokes.orEmpty()
+
+                // Ghost outlines
+                strokes.forEachIndexed { idx, pts ->
+                    val showGuide = when {
+                        idx < doneCount -> false
+                        mode == "blank" -> showHintStroke && idx == doneCount
+                        mode == "hint" -> showHintStroke && idx == doneCount
+                        else -> true
+                    }
+                    if (showGuide) {
+                        val isNext = idx == doneCount
+                        drawPath(
+                            path = pts.toWPath(scale),
+                            color = if (isNext && mode != "watch") p.sakura.copy(alpha = 0.45f) else p.textPrimary.copy(alpha = 0.16f),
+                            style = Stroke(if (isNext) 6.5.dp.toPx() else 5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = if (isNext) null else dash),
+                        )
+                    }
+                }
+
+                // Completed strokes (component-colored in Watch mode, Jade in practice!)
+                for (i in 0 until minOf(doneCount, strokes.size)) {
+                    val col = if (mode == "watch") componentColors[i % componentColors.size] else p.jade
+                    drawPath(strokes[i].toWPath(scale), color = col, style = strokeBase)
+                }
+
+                // Animated active stroke
+                if (animStrokeIdx in strokes.indices) {
+                    val pts = strokes[animStrokeIdx]
+                    val maxIdx = (pts.size * animProgress.value).toInt().coerceAtLeast(1)
+                    val col = componentColors[animStrokeIdx % componentColors.size]
+                    drawPath(pts.take(maxIdx).toWPath(scale), color = col, style = strokeBase)
+                }
+
+                // Numbered start badges (toggleable!)
+                if (store.showStrokeNumbers) {
+                    val textPaint = android.graphics.Paint().apply {
+                        color = android.graphics.Color.WHITE
+                        textSize = 11.dp.toPx()
+                        textAlign = android.graphics.Paint.Align.CENTER
+                        isFakeBoldText = true
+                        isAntiAlias = true
+                    }
+                    strokes.forEachIndexed { i, pts ->
+                        val showNum = mode == "watch" || i <= doneCount || (mode == "hint" && i == doneCount)
+                        if (showNum) {
+                            val st = pts.first()
+                            val cx = st.x * scale; val cy = st.y * scale
+                            drawCircle(if (i == doneCount) p.hanko else p.bgElevated.copy(alpha = 0.9f), 9.dp.toPx(), Offset(cx, cy))
+                            drawContext.canvas.nativeCanvas.drawText("${i + 1}", cx, cy + 4.dp.toPx(), textPaint)
+                        }
+                    }
+                } else if (doneCount in strokes.indices && animStrokeIdx < 0 && mode != "blank") {
+                    val st = strokes[doneCount].first()
+                    val c = Offset(st.x * scale, st.y * scale)
+                    drawCircle(p.hanko.copy(alpha = 0.28f), 12.dp.toPx(), c)
+                    drawCircle(p.hanko, 6.dp.toPx(), c)
+                }
+
+                if (badFlash.size >= 2) drawPath(badFlash.toWOffPath(), color = p.hanko.copy(alpha = 0.72f), style = strokeBase)
+                if (livePoints.size >= 2) drawPath(livePoints.toWOffPath(), color = p.sakura, style = strokeBase)
+            }
+        }
+
+        Text(statusMsg, fontFamily = NotoSansJp, fontWeight = FontWeight.Medium, fontSize = 13.5.sp, color = p.sakura, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+
+        // Speed & Numbers pills
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+            StatusPill("Speed ${String.format("%.2g", store.writeSpeed)}×", textColor = p.accent, onClick = { store.cycleWriteSpeed() })
+            StatusPill(if (store.showStrokeNumbers) "Nums ON" else "Nums OFF", textColor = if (store.showStrokeNumbers) p.jade else p.textMuted, onClick = { store.toggleStrokeNums() })
+            StatusPill("Clear", textColor = p.textSecondary, onClick = { doneCount = 0; rowMisses = 0 })
+        }
+
+        // Thumb-Zone Playback Dock (52dp!)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TactileButton("‹", { val i = chars.indexOf(currentChar).coerceAtLeast(0); if (chars.isNotEmpty()) currentChar = chars[(i - 1 + chars.size) % chars.size] }, containerColor = p.bgElevated, contentColor = p.textPrimary, borderColor = p.borderSubtle, height = 52.dp, fontSize = 18)
+            TactileButton("▶ Play", { playTrigger++ }, Modifier.weight(1f), p.accent, p.onAccent, height = 52.dp)
+            TactileButton("Step", { if (doneCount < totalStrokes) { doneCount++; statusMsg = "Stroke $doneCount/$totalStrokes" } else doneCount = 0 }, containerColor = p.bgElevated, contentColor = p.textPrimary, borderColor = p.borderSubtle, height = 52.dp, fontSize = 12)
+            TactileButton("Hint", { showHintStroke = true }, containerColor = p.bgElevated, contentColor = p.gold, borderColor = p.borderSubtle, height = 52.dp, fontSize = 12)
+            TactileButton("›", { val i = chars.indexOf(currentChar).coerceAtLeast(0); if (chars.isNotEmpty()) currentChar = chars[(i + 1) % chars.size] }, containerColor = p.bgElevated, contentColor = p.textPrimary, borderColor = p.borderSubtle, height = 52.dp, fontSize = 18)
+        }
+
+        // 10-Char Blank Drill + Audio Slot Quiz
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TactileButton(
+                text = "10-Char Drill",
+                onClick = {
+                    val picked = chars.shuffled().take(10).map { ch -> ch to (repo.kanjiMap[ch]?.meaning ?: repo.toRomaji(ch)) }
+                    if (picked.isNotEmpty()) {
+                        drillMode = "blank"; drillQueue = picked; drillIdx = 0; drillSubIdx = 0
+                        currentChar = picked[0].first; mode = "blank"; doneCount = 0
+                    }
+                },
+                modifier = Modifier.weight(1f), containerColor = p.jade, contentColor = p.onAccent, height = 44.dp, fontSize = 12,
+            )
+            TactileButton(
+                text = "Audio Slot Quiz",
+                onClick = {
+                    val picked = repo.buildAudioSlotWords(8)
+                    if (picked.isNotEmpty()) {
+                        drillMode = "audio"; drillQueue = picked; drillIdx = 0; drillSubIdx = 0
+                        currentChar = picked[0].first[0].toString(); mode = "blank"; doneCount = 0
+                        onSpeak(picked[0].first)
+                    }
+                },
+                modifier = Modifier.weight(1f), containerColor = p.hanko, contentColor = Color.White, height = 44.dp, fontSize = 12,
+            )
+        }
+
+        if (kjInfo != null && kjInfo.hook.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(14.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("MNEMONIC HOOK", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.gold)
+                Text(kjInfo.hook, fontFamily = NotoSansJp, fontSize = 13.5.sp, lineHeight = 18.sp, color = p.textSecondary)
+            }
+        }
+        if (exampleWords.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(14.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("EXAMPLE WORDS", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.accent)
+                exampleWords.forEach { w ->
+                    Row(modifier = Modifier.fillMaxWidth().clickable { onSpeak(w.surface) }, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${w.surface} (${w.reading})", fontFamily = NotoSerifJp, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.textPrimary, modifier = Modifier.weight(1f))
+                        Text(w.gloss.take(26), fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showPicker) {
+        CharacterPickerSheet(repo, store, group, currentChar, { group = it }, { currentChar = it; drillMode = ""; showPicker = false }, { showPicker = false })
+    }
+}
+
+private fun List<StrokePoint>.toWPath(scale: Float): Path = Path().apply {
+    forEachIndexed { idx, pt -> if (idx == 0) moveTo(pt.x * scale, pt.y * scale) else lineTo(pt.x * scale, pt.y * scale) }
+}
+private fun List<Offset>.toWOffPath(): Path = Path().apply {
+    forEachIndexed { idx, pt -> if (idx == 0) moveTo(pt.x, pt.y) else lineTo(pt.x, pt.y) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CharacterPickerSheet(
+    repo: StudyRepository,
+    store: ProgressStore,
+    group: String,
+    selected: String,
+    onChangeGroup: (String) -> Unit,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val p = LocalStudioPalette.current
+    var q by remember { mutableStateOf("") }
+    val list = remember(group, q) {
+        repo.strokeChars(group).filter { ch ->
+            val s = q.trim().lowercase()
+            s.isEmpty() || ch.contains(s) || repo.toRomaji(ch).contains(s) || (repo.kanjiMap[ch]?.meaning?.lowercase()?.contains(s) == true)
+        }
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bgElevated, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp).navigationBarsPadding().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SegmentedPills(listOf("hira" to "Hiragana (81)", "kata" to "Katakana (82)", "kanji" to "Kanji (300)"), group, onChangeGroup)
+            OutlinedTextField(value = q, onValueChange = { q = it }, leadingIcon = { Icon(Icons.Rounded.Search, null, tint = p.textMuted) }, placeholder = { Text("Filter character or meaning…", fontSize = 13.5.sp, color = p.textMuted) }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+            LazyVerticalGrid(columns = GridCells.Fixed(5), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+                items(list) { ch ->
+                    val isSel = ch == selected
+                    val cleans = store.writeBoxMap[ch]?.cleans ?: 0
+                    Box(
+                        modifier = Modifier
+                            .aspectRatio(1f).clip(RoundedCornerShape(12.dp))
+                            .background(when { isSel -> p.sakura.copy(alpha = 0.24f); cleans >= 3 -> p.gold.copy(alpha = 0.16f); cleans > 0 -> p.jade.copy(alpha = 0.12f); else -> p.bgCard })
+                            .border(if (isSel) 1.5.dp else 1.dp, if (isSel) p.sakura else if (cleans >= 3) p.gold else p.borderSubtle, RoundedCornerShape(12.dp))
+                            .clickable { onPick(ch) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(ch, fontFamily = NotoSerifJp, fontWeight = FontWeight.SemiBold, fontSize = 23.sp, color = if (isSel) p.sakura else p.textPrimary)
+                        if (cleans >= 3) Box(Modifier.align(Alignment.TopEnd).padding(5.dp).size(6.dp).clip(CircleShape).background(p.gold))
+                    }
+                }
+            }
+        }
+    }
+}

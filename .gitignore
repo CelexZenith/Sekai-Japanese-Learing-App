@@ -1,0 +1,18 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Android Studio / IDEA
+*.iml
+.idea/
+local.properties
+
+# Release signing secrets (NEVER commit!)
+keystore/
+*.jks
+*.keystore
+keystore.properties

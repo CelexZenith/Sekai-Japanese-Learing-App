@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Coral Sekai seal matching SekaiSplash opener -->
+    <path
+        android:fillColor="#E14E60"
+        android:pathData="M34,24 L74,24 Q84,24 84,34 L84,74 Q84,84 74,84 L34,84 Q24,84 24,74 L24,34 Q24,24 34,24 Z" />
+    <!-- Subtle inner border -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.22"
+        android:strokeWidth="1.6"
+        android:fillColor="#00000000"
+        android:pathData="M37,29 L71,29 Q79,29 79,37 L79,71 Q79,79 71,79 L37,79 Q29,79 29,71 L29,37 Q29,29 37,29 Z" />
+    <!-- 世 (Sekai) calligraphic strokes scaled neatly inside the seal -->
+    <group
+        android:translateX="30"
+        android:translateY="30"
+        android:scaleX="0.48"
+        android:scaleY="0.48">
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="8.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M14 43L87 39" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="8.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M49 17L49 64" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="8.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M69 20L69 64" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="8.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M50 62L69 62" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="8.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:pathData="M29 23L29 77Q29 84 37 84L85 82" />
+    </group>
+</vector>

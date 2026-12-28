@@ -22,6 +22,8 @@ data class StrokePoint(val x: Float, val y: Float)
 data class StrokeGlyph(
     val ch: String,
     val strokes: List<List<StrokePoint>>,
+    val svgPaths: List<String> = emptyList(),
+    val partIndices: List<Int> = emptyList(),
 )
 
 data class FlashcardItem(
@@ -178,6 +180,61 @@ data class RoadExercise(
     val answer: String,
     val options: List<String> = emptyList(),
     val pairs: List<Pair<String, String>> = emptyList(),
+    val chars: List<String> = if (target.isNotEmpty()) listOf(target) else emptyList(),
+    val speakText: String = target,
+    val hard: Boolean = false,
+    val retry: Boolean = false,
+    val extraInfo: String = "",
+    val romaji: String = "",
+    val gloss: String = "",
+    val isTwoWay: Boolean = false,
+    val tab: String = "",
+)
+
+data class RoadLessonPlan(
+    val tab: String,
+    val focus: List<String>,
+    val queue: List<RoadExercise>,
+    val review: Boolean = false,
+    val drill: Boolean = false,
+    val pairKey: String? = null,
+)
+
+data class RoadCharResult(
+    val ch: String,
+    val before: Int,
+    val after: Int,
+    val credited: Boolean,
+    val refreshed: Boolean,
+    val slipped: Boolean,
+    val nextDueDays: Int?,
+    val acc: Float,
+)
+
+data class MixupOutcome(
+    val cleared: Boolean,
+    val clean: Boolean,
+    val left: Int = 0,
+    val improved: Boolean = false,
+)
+
+data class MixupPairEntry(
+    val key: String,
+    val a: String,
+    val b: String,
+    val slips: Int = 0,
+    val seed: Boolean = false,
+)
+
+data class RoadSummary(
+    val tab: String,
+    val results: List<RoadCharResult>,
+    val xpEarned: Int,
+    val accuracyPct: Int,
+    val review: Boolean,
+    val drill: Boolean,
+    val mixOutcome: MixupOutcome? = null,
+    val suggestedPair: MixupPairEntry? = null,
 )
 
 data class CharMastery(

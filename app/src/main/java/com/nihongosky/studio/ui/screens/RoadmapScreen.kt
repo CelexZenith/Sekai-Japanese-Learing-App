@@ -1,16 +1,27 @@
 package com.nihongosky.studio.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
@@ -19,14 +30,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -54,69 +66,114 @@ fun RoadmapScreen(
     var script by remember { mutableStateOf("hira") }
     var showDakuten by remember { mutableStateOf(false) }
     var kanjiQuery by remember { mutableStateOf("") }
-    var activeLesson by remember { mutableStateOf<List<RoadExercise>?>(null) }
-    var activeLessonLabel by remember { mutableStateOf("Lesson") }
-    var duelPair by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    val inFullScreen = activeLesson != null || duelPair != null
+    var activePlan by remember { mutableStateOf<RoadLessonPlan?>(null) }
+    var activeSummary by remember { mutableStateOf<RoadSummary?>(null) }
+    var showMixupsPicker by remember { mutableStateOf(false) }
+    var lastStartParams by remember { mutableStateOf<Triple<String?, Boolean, Pair<String, String>?>>(Triple(null, false, null)) }
+
+    val inFullScreen = activePlan != null || activeSummary != null || showMixupsPicker
     LaunchedEffect(inFullScreen) { onFullScreenChanged(inFullScreen) }
     DisposableEffect(Unit) { onDispose { onFullScreenChanged(false) } }
 
-    // If a Lesson or Duel is active, render it as a FULL-SCREEN dedicated window!
-    val lessonQs = activeLesson
-    if (lessonQs != null && lessonQs.isNotEmpty()) {
-        BackHandler { activeLesson = null }
-        RoadLessonFullScreen(
-            title = activeLessonLabel,
-            initialQueue = lessonQs,
+    fun launchLesson(clicked: String? = null, review: Boolean = false, confusePair: Pair<String, String>? = null) {
+        val plan = repo.buildRoadLessonPlan(script, store, clicked = clicked, review = review, confusePair = confusePair)
+        if (plan == null || plan.queue.size < 10) {
+            onToast(
+                when {
+                    confusePair != null -> "That mix-up can’t be drilled right now."
+                    review -> "Nothing to review yet. Learn some characters first."
+                    else -> "Nothing to practise in this tab yet."
+                }
+            )
+            return
+        }
+        lastStartParams = Triple(clicked, review, confusePair)
+        showMixupsPicker = false
+        activeSummary = null
+        activePlan = plan
+    }
+
+    // 1. Summary Screen (after completing a lesson)
+    val summary = activeSummary
+    if (summary != null) {
+        BackHandler { activeSummary = null }
+        RoadSummaryFullScreen(
+            summary = summary,
             repo = repo,
-            store = store,
             onSpeak = onSpeak,
-            onWriteFull = { ch -> activeLesson = null; onWriteChar(ch) },
-            onComplete = { ok, tot ->
-                activeLesson = null
-                store.finishRoadLesson()
-                onToast("Lesson complete! $ok/$tot · +25 XP · Road goal +1")
+            onContinue = { activeSummary = null },
+            onDrillSuggested = { pair -> launchLesson(confusePair = pair.a to pair.b) },
+            onPracticeAgain = {
+                val (clk, rev, pair) = lastStartParams
+                val validPair = if (pair != null && (store.mixups.containsKey(listOf(pair.first, pair.second).sorted().joinToString("|")) || repo.isLookalikePair(pair.first, pair.second))) pair else null
+                launchLesson(clicked = clk, review = rev, confusePair = validPair)
             },
-            onClose = { activeLesson = null },
         )
         return
     }
 
-    val dp = duelPair
-    if (dp != null) {
-        BackHandler { duelPair = null }
-        MixupDuelFullScreen(
-            pair = dp,
+    // 2. Full-screen Lesson Runner
+    val plan = activePlan
+    if (plan != null) {
+        BackHandler { activePlan = null }
+        RoadLessonFullScreen(
+            plan = plan,
+            repo = repo,
+            store = store,
+            onSpeak = onSpeak,
+            onWriteFull = { ch -> activePlan = null; onWriteChar(ch) },
+            onComplete = { perCharStats, xpEarned, okCount, origCount, mixErrs ->
+                val isSeed = plan.drill && plan.pairKey != null && (store.mixups[plan.pairKey] ?: 0) == 0 &&
+                    plan.focus.size == 2 && repo.isLookalikePair(plan.focus[0], plan.focus[1])
+                val res = store.commitRoadLesson(
+                    tab = plan.tab,
+                    focus = plan.focus,
+                    perCharStats = perCharStats,
+                    review = plan.review,
+                    drill = plan.drill,
+                    pairKey = plan.pairKey,
+                    mixErrs = mixErrs,
+                    isLookalikeSeed = isSeed,
+                    xpEarned = xpEarned,
+                    origCount = origCount,
+                    okCount = okCount,
+                    repo = repo,
+                )
+                activePlan = null
+                activeSummary = res
+            },
+            onClose = { activePlan = null }, // Quitting awards NOTHING!
+        )
+        return
+    }
+
+    // 3. Full-screen Mix-ups Picker
+    if (showMixupsPicker) {
+        BackHandler { showMixupsPicker = false }
+        MixupsPickerFullScreen(
             script = script,
             repo = repo,
             store = store,
-            onSpeak = onSpeak,
-            onDone = { duelPair = null; onToast("Mix-up duel finished!") },
-            onClose = { duelPair = null },
+            onPickPair = { pair -> launchLesson(confusePair = pair.a to pair.b) },
+            onBack = { showMixupsPicker = false },
         )
         return
     }
 
+    // 4. Roadmap Home Screen
     val _v = store.version
     val activeFlat = remember(script, showDakuten, repo.loaded) {
         if (script == "kanji") repo.orderedKanji.map { it.ch } else repo.flatKana(script, showDakuten)
     }
     val masteredCount = activeFlat.count { store.charLevel(it) >= 5 }
+    val practicedCount = activeFlat.count { store.charLevel(it) > 0 }
     val dueChars = activeFlat.filter { store.isCharDue(it) }
     val progress = if (activeFlat.isNotEmpty()) activeFlat.sumOf { store.charLevel(it) } / (activeFlat.size * 5f) else 0f
 
-    val nextFocus = remember(script, showDakuten, _v) {
-        if (script == "kanji") repo.orderedKanji.map { it.ch }.filter { store.charLevel(it) < 5 }.take(3)
-        else {
-            val rows = if (script == "hira") repo.hiraMain else repo.kataMain
-            val row = rows.firstOrNull { r -> r.filterNotNull().any { store.charLevel(it) < 5 } }?.filterNotNull()
-                ?: rows.firstOrNull()?.filterNotNull().orEmpty()
-            row.filter { store.charLevel(it) < 5 }.ifEmpty { row }.take(3)
-        }
-    }
-    val hotPairs = store.hotMixupPairs()
-    val seedPairs = remember(script, repo.loaded) { repo.findMixupPairs(script) }
+    val mixPairs = remember(script, _v, repo.loaded) { store.mixupsForTab(script, repo, minSlips = 2) }
+    val seedPairs = remember(script, _v, repo.loaded) { store.seedLookalikePairs(script, repo) }
+    val totalMixCount = mixPairs.size + seedPairs.size
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -131,38 +188,46 @@ fun RoadmapScreen(
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     ProgressRing(progress = progress, label = "${(progress * 100).toInt()}%", size = 62.dp)
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("NEXT LESSON · ${script.uppercase()} · TRACE + SOUND + PAIRS", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = p.sakura)
-                        Text(nextFocus.joinToString(" · ").ifEmpty { "All mastered!" }, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary)
-                        Text("$masteredCount / ${activeFlat.size} mastered · ${store.lessonsDone} lessons · ${dueChars.size} due", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
+                        Text("CHARACTER ROADMAP · ${script.uppercase()}", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = p.sakura)
+                        Text("$masteredCount / ${activeFlat.size} mastered", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 21.sp, color = p.textPrimary)
+                        Text("$practicedCount practiced · ${store.xp} XP · ${store.lessonsDone} lessons", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
                     }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TactileButton(
-                        text = "Start Lesson →",
-                        onClick = {
-                            if (nextFocus.isNotEmpty()) {
-                                activeLessonLabel = "Focus: ${nextFocus.joinToString(" ")}"
-                                activeLesson = repo.buildRoadLesson(nextFocus, script, store)
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        containerColor = p.accent,
-                        contentColor = p.onAccent,
-                        height = 48.dp,
-                    )
-                    if (dueChars.isNotEmpty()) {
-                        TactileButton(
-                            text = "Review (${dueChars.size})",
-                            onClick = {
-                                activeLessonLabel = "Review Due"
-                                activeLesson = repo.buildRoadLesson(dueChars.take(3), script, store)
-                            },
-                            containerColor = p.bgCard,
-                            contentColor = p.gold,
-                            borderColor = p.gold.copy(alpha = 0.6f),
-                            height = 48.dp,
-                            fontSize = 12,
-                        )
+                TactileButton(
+                    text = "LEARN THE CHARACTERS",
+                    onClick = { launchLesson() },
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = p.accent,
+                    contentColor = p.onAccent,
+                    height = 48.dp,
+                    enabled = activeFlat.isNotEmpty(),
+                )
+                if (dueChars.isNotEmpty() || totalMixCount > 0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (totalMixCount > 0) {
+                            TactileButton(
+                                text = "⇄ FIX MIX-UPS · $totalMixCount",
+                                onClick = { showMixupsPicker = true },
+                                modifier = Modifier.weight(1f),
+                                containerColor = p.hanko.copy(alpha = 0.16f),
+                                contentColor = p.hanko,
+                                borderColor = p.hanko.copy(alpha = 0.55f),
+                                height = 44.dp,
+                                fontSize = 12,
+                            )
+                        }
+                        if (dueChars.isNotEmpty()) {
+                            TactileButton(
+                                text = "↻ REVIEW ${dueChars.size} DUE",
+                                onClick = { launchLesson(review = true) },
+                                modifier = Modifier.weight(1f),
+                                containerColor = p.bgCard,
+                                contentColor = p.gold,
+                                borderColor = p.gold.copy(alpha = 0.6f),
+                                height = 44.dp,
+                                fontSize = 12,
+                            )
+                        }
                     }
                 }
             }
@@ -173,14 +238,14 @@ fun RoadmapScreen(
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 SegmentedPills(
-                    options = listOf("hira" to "Hiragana", "kata" to "Katakana", "kanji" to "Kanji (300)"),
+                    options = listOf("hira" to "HIRAGANA", "kata" to "KATAKANA", "kanji" to "KANJI"),
                     selectedId = script,
                     onSelect = { script = it },
                     modifier = Modifier.weight(1f),
                 )
                 if (script != "kanji") {
                     StatusPill(
-                        label = if (showDakuten) "✓ Dak" else "+ Dak",
+                        label = if (showDakuten) "Hide Dak" else "Show Dak",
                         textColor = if (showDakuten) p.jade else p.textSecondary,
                         borderColor = if (showDakuten) p.jade.copy(alpha = 0.6f) else p.borderSubtle,
                         onClick = { showDakuten = !showDakuten },
@@ -194,7 +259,7 @@ fun RoadmapScreen(
                 OutlinedTextField(
                     value = kanjiQuery,
                     onValueChange = { kanjiQuery = it },
-                    placeholder = { Text("Search 300 kanji…", fontSize = 13.5.sp, color = p.textMuted, maxLines = 1) },
+                    placeholder = { Text("Filter kanji by character or meaning…", fontSize = 13.5.sp, color = p.textMuted, maxLines = 1) },
                     leadingIcon = { Icon(Icons.Rounded.Search, null, tint = p.textMuted) },
                     trailingIcon = {
                         if (kanjiQuery.isNotEmpty()) IconButton(onClick = { kanjiQuery = "" }) { Icon(Icons.Rounded.Close, null, tint = p.textMuted) }
@@ -204,10 +269,6 @@ fun RoadmapScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-        }
-
-        if (script == "kanji") {
-            // 4-column grid gives Kanji tiles plenty of horizontal room so full English meanings show cleanly without cutting off!
             val filtered = repo.orderedKanji.filter {
                 val q = kanjiQuery.trim().lowercase()
                 q.isEmpty() || it.ch.contains(q) || it.meaning.lowercase().contains(q) || it.on.contains(q) || it.kun.contains(q)
@@ -215,16 +276,13 @@ fun RoadmapScreen(
             items(filtered) { row ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     row.forEach { k ->
+                        val meta = repo.roadCharMeta(k.ch, "kanji")
                         KanaTile(
                             glyph = k.ch,
-                            sub = k.meaning.split(";", ",").first().trim(),
+                            sub = meta.sub,
                             level = store.charLevel(k.ch),
                             due = store.isCharDue(k.ch),
-                            onClick = {
-                                onSpeak(k.kun.ifEmpty { k.ch })
-                                activeLessonLabel = "Kanji: ${k.ch}"
-                                activeLesson = repo.buildRoadLesson(listOf(k.ch), "kanji", store)
-                            },
+                            onClick = { launchLesson(clicked = k.ch) },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -243,18 +301,12 @@ fun RoadmapScreen(
                         if (ch == null) {
                             Spacer(Modifier.weight(1f))
                         } else {
-                            val rowFocus = row.filterNotNull().take(3)
                             KanaTile(
                                 glyph = ch,
-                                sub = repo.toRomaji(ch),
+                                sub = repo.roadCharMeta(ch, script).sub,
                                 level = store.charLevel(ch),
                                 due = store.isCharDue(ch),
-                                onClick = {
-                                    onSpeak(ch)
-                                    val focus = (listOf(ch) + rowFocus.filter { it != ch }).distinct().take(2)
-                                    activeLessonLabel = "Practice: $ch"
-                                    activeLesson = repo.buildRoadLesson(focus, script, store)
-                                },
+                                onClick = { launchLesson(clicked = ch) },
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -262,77 +314,192 @@ fun RoadmapScreen(
                 }
             }
         }
-
-        item {
-            val pair = hotPairs.firstOrNull() ?: seedPairs.firstOrNull()
-            if (pair != null) {
-                val label = if (hotPairs.isNotEmpty()) "${hotPairs.size} personal mix-ups · Duel ${pair.first} vs ${pair.second}"
-                else "Look-alike duel · ${pair.first} vs ${pair.second} (${seedPairs.size} seed groups)"
-                Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.hanko.copy(alpha = 0.14f)).border(1.dp, p.hanko.copy(alpha = 0.45f), RoundedCornerShape(16.dp)).clickable { duelPair = pair }.padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(label, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.sakura, modifier = Modifier.weight(1f))
-                    Text("Duel →", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textPrimary)
-                }
-            }
-        }
     }
 }
 
 /**
- * FULL-SCREEN Roadmap Lesson Window (replaces ModalBottomSheet):
- * - Clean top bar: ✕ close, smooth progress bar, exercise badge
- * - Zero bottom-sheet drag conflict when tracing KanjiVG strokes!
- * - Pinned thumb-zone bottom bar with safe-area padding
+ * Full-screen Roadmap Lesson Runner matching jroad.js 1:1:
+ * - Single (`S`): Audio + prompt (NO answer kanji/kana shown!), 4 char options (or 2 in head-to-head S2)
+ * - Word (`W`): Audio + romaji prompt, 4 word options, final word tagged HARD EXERCISE
+ * - Kanji Reading (`R`): Audio + big kanji + 4 kana reading options
+ * - Kanji Meaning (`M`): Audio + big kanji + 4 English meaning options
+ * - Trace (`T`): Audio + label + Stroke guide link + KanjiVG canvas w/ dashed blue guide arrow
+ * - Pairs (`P`): 2 columns, left plays audio, 2+ mistakes re-queue once
+ * - Two-step CHECK -> Feedback -> CONTINUE flow, deferred progress commit on Summary!
  */
 @Composable
 private fun RoadLessonFullScreen(
-    title: String,
-    initialQueue: List<RoadExercise>,
+    plan: RoadLessonPlan,
     repo: StudyRepository,
     store: ProgressStore,
     onSpeak: (String) -> Unit,
     onWriteFull: (String) -> Unit,
-    onComplete: (Int, Int) -> Unit,
+    onComplete: (Map<String, Pair<Int, Int>>, Int, Int, Int, Int) -> Unit,
     onClose: () -> Unit,
 ) {
     val p = LocalStudioPalette.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    var queue by remember(initialQueue) { mutableStateOf(initialQueue) }
-    val retryQueue = remember(initialQueue) { mutableStateListOf<RoadExercise>() }
-    var isRetry by remember(initialQueue) { mutableStateOf(false) }
-    var idx by remember(initialQueue) { mutableIntStateOf(0) }
-    var okCount by remember(initialQueue) { mutableIntStateOf(0) }
+    val origCount = plan.queue.size
+    val queue = remember(plan) { mutableStateListOf<RoadExercise>().apply { addAll(plan.queue) } }
+    var idx by remember(plan) { mutableIntStateOf(0) }
+    var xpEarned by remember(plan) { mutableIntStateOf(0) }
+    var okCount by remember(plan) { mutableIntStateOf(0) }
+    var retriesQueued by remember(plan) { mutableIntStateOf(0) }
+    var mixErrs by remember(plan) { mutableIntStateOf(0) }
+    val perCharOk = remember(plan) { mutableMapOf<String, Int>() }
+    val perCharTot = remember(plan) { mutableMapOf<String, Int>() }
 
-    val ex = queue.getOrNull(idx) ?: return
-    var chosen by remember(ex, idx, isRetry) { mutableStateOf<String?>(null) }
+    fun noteStat(chars: List<String>, okFn: (String) -> Boolean) {
+        for (c in chars) {
+            perCharTot[c] = (perCharTot[c] ?: 0) + 1
+            if (okFn(c)) perCharOk[c] = (perCharOk[c] ?: 0) + 1
+        }
+    }
 
+    fun queueRetry(ex: RoadExercise): Boolean {
+        if (ex.retry || retriesQueued >= 5) return false
+        retriesQueued++
+        queue.add(ex.copy(retry = true, hard = false, options = if (ex.options.isNotEmpty()) ex.options.shuffled() else ex.options))
+        return true
+    }
+
+    val ex = queue.getOrNull(idx)
+    if (ex == null) {
+        LaunchedEffect(Unit) {
+            val stats = plan.focus.associateWith { c -> (perCharOk[c] ?: 0) to (perCharTot[c] ?: 0) }
+            onComplete(stats, xpEarned, okCount, origCount, mixErrs)
+        }
+        return
+    }
+
+    // Per-exercise state (keyed on idx so retries get fresh state!)
+    var selectedOpt by remember(idx) { mutableStateOf<String?>(null) }
+    var checked by remember(idx) { mutableStateOf(false) }
+    var wasOk by remember(idx) { mutableStateOf(false) }
+    var feedbackMain by remember(idx) { mutableStateOf("") }
+    var feedbackExtra by remember(idx) { mutableStateOf("") }
+    var retryNote by remember(idx) { mutableStateOf(false) }
+
+    // Trace state
     val glyph = if (ex.kind == "T") repo.strokesMap[ex.target] else null
-    var doneStrokes by remember(ex, idx, isRetry) { mutableIntStateOf(0) }
-    var rowMisses by remember(ex, idx, isRetry) { mutableIntStateOf(0) }
-    var livePts by remember(ex, idx, isRetry) { mutableStateOf<List<Offset>>(emptyList()) }
-    var badPts by remember(ex, idx, isRetry) { mutableStateOf<List<Offset>>(emptyList()) }
-    var traceMsg by remember(ex, idx, isRetry) { mutableStateOf("Trace from the red dot following the direction") }
-    val traceComplete = ex.kind == "T" && (glyph == null || doneStrokes >= glyph.strokes.size)
+    var doneStrokes by remember(idx) { mutableIntStateOf(0) }
+    var misses by remember(idx) { mutableIntStateOf(0) }
+    var forgiven by remember(idx) { mutableIntStateOf(0) }
+    var pulseGuide by remember(idx) { mutableStateOf(false) }
+    var livePts by remember(idx) { mutableStateOf<List<Offset>>(emptyList()) }
+    var badPts by remember(idx) { mutableStateOf<List<Offset>>(emptyList()) }
+    var traceMsg by remember(idx) { mutableStateOf("Follow the dashed blue arrow") }
+    var traceIsBad by remember(idx) { mutableStateOf(false) }
+    var snapStrokeIdx by remember(idx) { mutableIntStateOf(-1) }
+    val snapProgress = remember(idx) { Animatable(1f) }
+    val shakeOffset = remember(idx) { Animatable(0f) }
+    val pulseTransition = rememberInfiniteTransition(label = "guidePulse")
+    val pulsePhase by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(750, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "pulsePhase",
+    )
+    val density = LocalDensity.current
 
-    var selLeft by remember(ex, idx, isRetry) { mutableStateOf<String?>(null) }
-    val matched = remember(ex, idx, isRetry) { mutableStateListOf<String>() }
-    val leftItems = remember(ex) { ex.pairs.map { it.first }.shuffled() }
-    val rightItems = remember(ex) { ex.pairs.shuffled() }
-    val pairComplete = ex.kind == "P" && matched.size >= ex.pairs.size
+    // Pairs state
+    val leftItems = remember(idx) { ex.pairs.map { it.first }.shuffled() }
+    val rightItems = remember(idx) { ex.pairs.shuffled() }
+    var selLeft by remember(idx) { mutableStateOf<String?>(null) }
+    var selRight by remember(idx) { mutableStateOf<String?>(null) }
+    val matched = remember(idx) { mutableStateListOf<String>() }
+    var badLeft by remember(idx) { mutableStateOf<String?>(null) }
+    var badRight by remember(idx) { mutableStateOf<String?>(null) }
+    var pairMistakes by remember(idx) { mutableIntStateOf(0) }
+    val pairMissChars = remember(idx) { mutableStateListOf<String>() }
 
-    LaunchedEffect(ex, idx, isRetry) {
-        if (ex.kind in listOf("S", "T", "R", "M")) onSpeak(ex.target)
+    // Auto-speak audio on question load (matches jroad.js!)
+    LaunchedEffect(idx) {
+        if (ex.kind == "T" && glyph == null) {
+            // No stroke data: don't trap the learner
+            checked = true
+            wasOk = true
+            xpEarned += 10
+            noteStat(listOf(ex.target)) { true }
+            traceMsg = "Stroke data unavailable for this character"
+        } else if (ex.speakText.isNotEmpty()) {
+            onSpeak(ex.speakText)
+        }
     }
 
     val advance: () -> Unit = {
-        if (idx + 1 < queue.size) idx++
-        else if (retryQueue.isNotEmpty() && !isRetry) {
-            queue = retryQueue.toList(); retryQueue.clear(); isRetry = true; idx = 0
-        } else onComplete(okCount, initialQueue.size)
+        if (idx + 1 < queue.size) {
+            idx++
+        } else {
+            val stats = plan.focus.associateWith { c -> (perCharOk[c] ?: 0) to (perCharTot[c] ?: 0) }
+            onComplete(stats, xpEarned, okCount, origCount, mixErrs)
+        }
+    }
+
+    fun checkChoice() {
+        val pick = selectedOpt ?: return
+        val ok = pick == ex.answer
+        checked = true
+        wasOk = ok
+        if (!ex.retry) noteStat(ex.chars) { ok }
+        if (!ok && !ex.retry) {
+            val slips = mutableListOf<Pair<String, String>>()
+            when {
+                ex.kind == "S" -> slips.add(ex.target to pick)
+                ex.kind == "W" && pick.length == ex.answer.length -> {
+                    for (i in ex.answer.indices) {
+                        if (ex.answer[i] != pick[i]) slips.add(ex.answer[i].toString() to pick[i].toString())
+                    }
+                    if (slips.size > 2) slips.clear()
+                }
+            }
+            if (plan.drill) {
+                if (slips.isNotEmpty()) mixErrs++
+            } else {
+                slips.forEach { (r, w) -> store.recordConfusion(r, w) }
+            }
+        }
+        if (ok) {
+            if (!ex.retry) okCount++
+            xpEarned += if (ex.retry) 5 else if (ex.hard) 15 else 10
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        } else {
+            retryNote = queueRetry(ex)
+        }
+        feedbackMain = if (ok) "Nicely done!" else "Correct answer: ${ex.answer}"
+        feedbackExtra = when (ex.kind) {
+            "W" -> ex.gloss
+            "R", "M" -> ex.extraInfo
+            else -> ""
+        }
+        onSpeak(ex.speakText.ifEmpty { ex.answer })
+    }
+
+    fun handlePairMatchCheck(lv: String, rv: String) {
+        if (lv == rv) {
+            matched.add(lv)
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            if (matched.size >= ex.pairs.size) {
+                checked = true
+                wasOk = true
+                if (!ex.retry && pairMistakes == 0) okCount++
+                xpEarned += if (ex.retry) 5 else 15
+                if (!ex.retry) noteStat(ex.chars) { c -> c !in pairMissChars }
+                if (pairMistakes >= 2) queueRetry(ex)
+            }
+        } else {
+            pairMistakes++
+            pairMissChars.add(lv)
+            pairMissChars.add(rv)
+            if (!ex.retry) {
+                if (plan.drill) mixErrs++ else store.recordConfusion(lv, rv)
+            }
+            badLeft = lv
+            badRight = rv
+            scope.launch { delay(380); badLeft = null; badRight = null }
+        }
     }
 
     Column(
@@ -342,200 +509,425 @@ private fun RoadLessonFullScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Full-Screen Header: ✕ + Progress Bar + Mode Badge
+        // Top Bar: ✕ + Progress Bar + Live ⚡ XP
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             IconButton(
                 onClick = onClose,
                 modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp)),
             ) {
-                Icon(Icons.Rounded.Close, contentDescription = "Close Lesson", tint = p.textPrimary)
+                Icon(Icons.Rounded.Close, contentDescription = "Exit Lesson", tint = p.textPrimary)
             }
-            Box(Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(999.dp)).background(p.bgCard)) {
-                Box(Modifier.fillMaxWidth((idx + 1f) / queue.size.coerceAtLeast(1)).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(if (isRetry) p.warn else p.jade))
+            Box(Modifier.weight(1f).height(9.dp).clip(RoundedCornerShape(999.dp)).background(p.bgCard)) {
+                val pct = (idx.toFloat() / queue.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+                Box(Modifier.fillMaxWidth(pct).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(if (ex.retry) p.warn else p.jade))
             }
-            val kindTag = when (ex.kind) { "T" -> "TRACE"; "W" -> "WORD"; "P" -> "PAIRS"; "R" -> "READING"; "M" -> "MEANING"; else -> "SOUND" }
-            StatusPill(if (isRetry) "RETRY" else kindTag, textColor = if (isRetry) p.warn else p.sakura)
+            StatusPill("⚡ $xpEarned", textColor = p.gold, bgColor = p.bgElevated)
         }
 
-        Text(
-            text = "$title · Question ${idx + 1} of ${queue.size}",
-            fontFamily = NotoSansJp,
-            fontSize = 12.5.sp,
-            color = p.textMuted,
-        )
+        // Badge banner (RETRY / HARD EXERCISE / REVIEW LESSON)
+        when {
+            ex.retry -> StatusPill("↻ TRY AGAIN", textColor = p.warn, borderColor = p.warn.copy(alpha = 0.6f))
+            ex.hard -> StatusPill("● HARD EXERCISE", textColor = p.hanko, borderColor = p.hanko.copy(alpha = 0.6f))
+            plan.review && idx == 0 -> StatusPill("↻ REVIEW LESSON", textColor = p.gold, borderColor = p.gold.copy(alpha = 0.6f))
+        }
 
-        // Centered Main Stage (expands to fill full screen!)
+        // Main Exercise Stage
         Column(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             when (ex.kind) {
                 "T" -> {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Text(ex.prompt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 26.sp, color = p.textPrimary)
-                        Text(ex.sub, fontFamily = NotoSansJp, fontSize = 14.5.sp, color = p.textSecondary)
+                    val meta = repo.roadCharMeta(ex.target, ex.tab)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text("Trace the character", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 23.sp, color = p.textPrimary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            IconButton(
+                                onClick = { onSpeak(ex.speakText.ifEmpty { ex.target }) },
+                                modifier = Modifier.size(46.dp).clip(CircleShape).background(p.accent.copy(alpha = 0.18f)).border(1.5.dp, p.accent, CircleShape),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Play sound", tint = p.accent)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(meta.label, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = p.textSecondary)
+                                Text(ex.target, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = p.textPrimary)
+                            }
+                            StatusPill("Stroke guide ↗", textColor = p.accent) { onWriteFull(ex.target) }
+                        }
 
-                        // HUGE unobstructed 324dp KanjiVG stroke canvas!
+                        // Smooth KanjiVG Cubic-Bézier Trace Canvas (exact match with web jroad.js!)
+                        val boardPadDp = 14.dp
+                        val boardPadPx = with(density) { boardPadDp.toPx() }
+                        val shakePx = with(density) { 5.dp.toPx() }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f)
-                                .heightIn(max = 340.dp)
+                                .heightIn(max = 330.dp)
+                                .graphicsLayer { translationX = shakeOffset.value * shakePx }
                                 .clip(RoundedCornerShape(26.dp))
                                 .background(p.bgCard)
-                                .border(2.dp, if (traceComplete) p.jade else p.borderStrong, RoundedCornerShape(26.dp))
-                                .pointerInput(ex, doneStrokes) {
-                                    if (glyph == null || traceComplete) return@pointerInput
-                                    detectDragGestures(
-                                        onDragStart = { s -> badPts = emptyList(); livePts = listOf(s) },
-                                        onDrag = { ch, _ -> ch.consume(); livePts = livePts + ch.position },
-                                        onDragEnd = {
-                                            if (doneStrokes < glyph.strokes.size && livePts.size >= 3) {
-                                                val padPx = 14.dp.toPx()
-                                                val innerSize = (size.width - padPx * 2).coerceAtLeast(1f)
-                                                val adjPts = livePts.map { Offset(it.x - padPx, it.y - padPx) }
-                                                val v = StrokeGrader.judge(adjPts, innerSize, glyph.strokes, doneStrokes, strictReversal = true)
-                                                if (v == StrokeVerdict.OK) {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    doneStrokes++
-                                                    rowMisses = 0
-                                                    traceMsg = StrokeGrader.verdictMessage(v, doneStrokes + 1, glyph.strokes.size)
-                                                    if (doneStrokes >= glyph.strokes.size) {
-                                                        if (!isRetry) { okCount++; store.recordCharResult(ex.target, true) }
-                                                        store.recordWriteSession(ex.target, 0)
-                                                    }
+                                .border(2.dp, when { checked -> p.jade; traceIsBad -> p.hanko; else -> p.borderStrong }, RoundedCornerShape(26.dp))
+                                .smoothTraceInput(
+                                    key = idx,
+                                    key2 = Triple(doneStrokes, misses, checked),
+                                    enabled = glyph != null && !checked,
+                                    padPx = boardPadPx,
+                                    minStep109 = 0.5f,
+                                    onStrokeStart = { s ->
+                                        badPts = emptyList()
+                                        traceIsBad = false
+                                        livePts = listOf(s)
+                                    },
+                                    onStrokePoint = { pt ->
+                                        livePts = livePts + pt
+                                    },
+                                    onStrokeEnd = { drawnPts, drawLen109, innerSize ->
+                                        val g = glyph
+                                        if (g != null && doneStrokes < g.strokes.size) {
+                                            val expLen = StrokeGrader.strokeLength(g.strokes[doneStrokes])
+                                            // Ignore accidental tiny taps on long strokes (jroad.js guard)
+                                            if (drawLen109 < 1.6f && expLen >= 14f) {
+                                                livePts = emptyList()
+                                                return@smoothTraceInput
+                                            }
+                                            val ptsForJudge = if (drawnPts.size < 3) {
+                                                drawnPts + List(3 - drawnPts.size) { drawnPts.last() }
+                                            } else drawnPts
+                                            val v = StrokeGrader.judge(ptsForJudge, innerSize, g.strokes, doneStrokes, strictReversal = true)
+                                            if (v == StrokeVerdict.OK) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                val acceptedIdx = doneStrokes
+                                                doneStrokes++
+                                                misses = 0
+                                                pulseGuide = false
+                                                traceIsBad = false
+                                                snapStrokeIdx = acceptedIdx
+                                                scope.launch {
+                                                    snapProgress.snapTo(0f)
+                                                    snapProgress.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+                                                }
+                                                if (doneStrokes >= g.strokes.size) {
+                                                    val clean = forgiven == 0
+                                                    checked = true
+                                                    wasOk = clean
+                                                    if (clean) okCount++
+                                                    xpEarned += 10
+                                                    noteStat(listOf(ex.target)) { clean }
+                                                    traceMsg = if (clean) "Great! ✓" else "Done: practise this one again soon"
+                                                    onSpeak(ex.speakText.ifEmpty { ex.target })
                                                 } else {
-                                                    rowMisses++
-                                                    badPts = livePts
-                                                    traceMsg = if (rowMisses >= 3) {
-                                                        doneStrokes++; rowMisses = 0
-                                                        "Auto-revealed after 3 tries — keep going!"
-                                                    } else StrokeGrader.verdictMessage(v, doneStrokes + 1, glyph.strokes.size)
-                                                    scope.launch { delay(380); badPts = emptyList() }
+                                                    traceMsg = "Nice · stroke ${doneStrokes + 1} of ${g.strokes.size}"
+                                                }
+                                            } else if (misses >= 2) {
+                                                // 3rd attempt snaps the stroke in (forgiven)
+                                                val acceptedIdx = doneStrokes
+                                                forgiven++
+                                                doneStrokes++
+                                                misses = 0
+                                                pulseGuide = false
+                                                traceIsBad = false
+                                                snapStrokeIdx = acceptedIdx
+                                                scope.launch {
+                                                    snapProgress.snapTo(0f)
+                                                    snapProgress.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+                                                }
+                                                if (doneStrokes >= g.strokes.size) {
+                                                    checked = true
+                                                    wasOk = false
+                                                    xpEarned += 10
+                                                    noteStat(listOf(ex.target)) { false }
+                                                    traceMsg = "Done: practise this one again soon"
+                                                    onSpeak(ex.speakText.ifEmpty { ex.target })
+                                                } else {
+                                                    traceMsg = "Hint used · stroke ${doneStrokes + 1} of ${g.strokes.size}"
+                                                }
+                                            } else {
+                                                misses++
+                                                badPts = drawnPts
+                                                traceIsBad = true
+                                                if (misses >= 2) pulseGuide = true
+                                                traceMsg = when (v) {
+                                                    StrokeVerdict.DIR -> "Other direction: start at the arrow"
+                                                    StrokeVerdict.ORDER -> "Wrong stroke: follow the stroke order"
+                                                    else -> "Trace along the dashed blue line"
+                                                }
+                                                scope.launch {
+                                                    shakeOffset.snapTo(1f)
+                                                    shakeOffset.animateTo(-0.8f, tween(55))
+                                                    shakeOffset.animateTo(0.55f, tween(55))
+                                                    shakeOffset.animateTo(-0.3f, tween(55))
+                                                    shakeOffset.animateTo(0f, tween(60))
+                                                }
+                                                scope.launch { delay(340); badPts = emptyList(); traceIsBad = false }
+                                            }
+                                        }
+                                        livePts = emptyList()
+                                    },
+                                    onStrokeCancel = { livePts = emptyList() },
+                                ),
+                        ) {
+                            key(glyph?.ch, idx) {
+                                Spacer(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(boardPadDp)
+                                        .drawWithCache {
+                                        val sc = size.width / 109f
+                                        val cachedPaths = glyph?.let { buildGlyphStrokePaths(it, sc) }.orEmpty()
+                                        val crossDash = PathEffect.dashPathEffect(floatArrayOf(2.5f * sc, 2.5f * sc))
+                                        val guideDash = PathEffect.dashPathEffect(floatArrayOf(2.4f * sc, 2.2f * sc))
+                                        val ghostStroke = Stroke(5.5f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                        val doneStroke = Stroke(4.5f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                        val liveStroke = Stroke(4.0f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                        val guideBlue = p.accent
+                                        onDrawBehind {
+                                            drawLine(p.borderSubtle, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), 0.8f * sc, pathEffect = crossDash)
+                                            drawLine(p.borderSubtle, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 0.8f * sc, pathEffect = crossDash)
+
+                                            // 1. Soft ghost silhouette of all strokes
+                                            cachedPaths.forEach { gp ->
+                                                drawPath(gp, p.textPrimary.copy(alpha = 0.16f), style = ghostStroke)
+                                            }
+                                            // 2. Completed strokes (with snap settle animation on latest accepted stroke!)
+                                            for (i in 0 until minOf(doneStrokes, cachedPaths.size)) {
+                                                if (i == snapStrokeIdx && snapProgress.value < 1f) {
+                                                    val t = snapProgress.value
+                                                    val w = (7.0f - 2.5f * t) * sc
+                                                    val a = 0.45f + 0.55f * t
+                                                    drawPath(cachedPaths[i], p.jade.copy(alpha = a), style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                                                } else {
+                                                    drawPath(cachedPaths[i], p.jade, style = doneStroke)
                                                 }
                                             }
-                                            livePts = emptyList()
-                                        },
-                                        onDragCancel = { livePts = emptyList() },
-                                    )
-                                },
-                        ) {
-                            Canvas(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-                                val sc = size.width / 109f
-                                val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 10f))
-                                drawLine(p.borderSubtle, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), 1.4.dp.toPx(), pathEffect = dash)
-                                drawLine(p.borderSubtle, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 1.4.dp.toPx(), pathEffect = dash)
-                                val st = Stroke(8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                                glyph?.strokes?.forEachIndexed { i, pts ->
-                                    val path = pts.toFPath(sc)
-                                    when {
-                                        i < doneStrokes -> drawPath(path, p.jade, style = st)
-                                        i == doneStrokes -> {
-                                            drawPath(path, p.accent.copy(alpha = 0.55f), style = Stroke(7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f))))
-                                            val s0 = Offset(pts.first().x * sc, pts.first().y * sc)
-                                            drawCircle(p.hanko.copy(alpha = 0.30f), 13.dp.toPx(), s0)
-                                            drawCircle(p.hanko, 6.5.dp.toPx(), s0)
+                                            // 3. Active guide curve (exact cubic Bézier + crisp dp-scaled dashes + arrow badge!)
+                                            val g = glyph
+                                            if (!checked && g != null && doneStrokes in cachedPaths.indices) {
+                                                val pBoost = if (pulseGuide) pulsePhase else 0f
+                                                val guideAlpha = if (pulseGuide) (0.35f + 0.65f * pulsePhase) else 0.95f
+                                                val guideW = (if (pulseGuide) 2.5f else 1.85f) * sc
+                                                drawPath(
+                                                    cachedPaths[doneStrokes],
+                                                    guideBlue.copy(alpha = guideAlpha),
+                                                    style = Stroke(guideW, cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = guideDash),
+                                                )
+                                                drawStartArrowBadge(
+                                                    pts = g.strokes[doneStrokes],
+                                                    scale = sc,
+                                                    fillColor = guideBlue,
+                                                    arrowColor = p.onAccent,
+                                                    radiusUnits = 4.4f,
+                                                    pulseBoost = pBoost,
+                                                )
+                                            }
+                                            // 4. Smooth quadratic-Bézier user ink (pixel-exact under finger!)
+                                            if (badPts.size >= 2) {
+                                                drawPath(buildSmoothInkPath(badPts), p.hanko.copy(alpha = 0.85f), style = liveStroke)
+                                            }
+                                            if (livePts.isNotEmpty()) {
+                                                drawPath(buildSmoothInkPath(livePts), guideBlue, style = liveStroke)
+                                            }
                                         }
-                                        else -> drawPath(path, p.textPrimary.copy(alpha = 0.14f), style = Stroke(5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                                    }
-                                }
-                                if (badPts.size >= 2) drawPath(badPts.toFOffPath(), p.hanko.copy(alpha = 0.72f), style = st)
-                                if (livePts.size >= 2) drawPath(livePts.toFOffPath(), p.sakura, style = st)
+                                    },
+                                )
                             }
                         }
 
-                        Text(traceMsg, fontFamily = NotoSansJp, fontWeight = FontWeight.Medium, fontSize = 14.5.sp, color = if (traceComplete) p.jade else p.sakura, textAlign = TextAlign.Center)
-                        StatusPill("Open in Writing Studio →", textColor = p.textSecondary) { onWriteFull(ex.target) }
+                        Text(
+                            traceMsg,
+                            fontFamily = NotoSansJp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.5.sp,
+                            color = when { checked -> p.jade; traceIsBad -> p.hanko; else -> p.accent },
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
 
                 "P" -> {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Text(ex.prompt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 24.sp, color = p.textPrimary)
-                        Text(ex.sub, fontFamily = NotoSansJp, fontSize = 14.5.sp, color = p.textSecondary)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text("Tap the matching pairs", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 23.sp, color = p.textPrimary)
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 leftItems.forEach { ch ->
-                                    val done = matched.contains(ch); val sel = selLeft == ch
+                                    val done = ch in matched
+                                    val sel = selLeft == ch
+                                    val bad = badLeft == ch
                                     Box(
                                         Modifier.fillMaxWidth().height(72.dp).clip(RoundedCornerShape(16.dp))
-                                            .background(if (done) p.jade.copy(alpha = 0.16f) else if (sel) p.accent.copy(alpha = 0.22f) else p.bgCard)
-                                            .border(1.5.dp, if (done) p.jade else if (sel) p.accent else p.borderSubtle, RoundedCornerShape(16.dp))
-                                            .clickable(enabled = !done) { selLeft = ch; onSpeak(ch) },
+                                            .background(when { done -> p.jade.copy(alpha = 0.16f); bad -> p.hanko.copy(alpha = 0.22f); sel -> p.accent.copy(alpha = 0.22f); else -> p.bgCard })
+                                            .border(1.5.dp, when { done -> p.jade; bad -> p.hanko; sel -> p.accent; else -> p.borderSubtle }, RoundedCornerShape(16.dp))
+                                            .clickable(enabled = !done && !checked) {
+                                                if (selLeft == ch) { selLeft = null; return@clickable }
+                                                selLeft = ch
+                                                onSpeak(ch)
+                                                val r = selRight
+                                                if (r != null) {
+                                                    selLeft = null; selRight = null
+                                                    handlePairMatchCheck(ch, r)
+                                                }
+                                            },
                                         contentAlignment = Alignment.Center,
-                                    ) { Text(ch, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = if (done) p.jade else p.textPrimary) }
+                                    ) {
+                                        Text(ch, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = if (done) p.jade else p.textPrimary)
+                                    }
                                 }
                             }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                rightItems.forEach { (ch, meaning) ->
-                                    val done = matched.contains(ch)
+                                rightItems.forEach { (ch, label) ->
+                                    val done = ch in matched
+                                    val sel = selRight == ch
+                                    val bad = badRight == ch
                                     Box(
                                         Modifier.fillMaxWidth().height(72.dp).clip(RoundedCornerShape(16.dp))
-                                            .background(if (done) p.jade.copy(alpha = 0.16f) else p.bgCard)
-                                            .border(1.dp, if (done) p.jade else p.borderSubtle, RoundedCornerShape(16.dp))
-                                            .clickable(enabled = !done && selLeft != null) {
-                                                if (selLeft == ch) {
-                                                    matched.add(ch)
-                                                    if (matched.size >= ex.pairs.size && !isRetry) { okCount++; store.recordCharResult(ch, true) }
-                                                } else if (selLeft != null && !isRetry) {
-                                                    store.recordCharResult(selLeft!!, false, confusedWith = ch)
+                                            .background(when { done -> p.jade.copy(alpha = 0.16f); bad -> p.hanko.copy(alpha = 0.22f); sel -> p.accent.copy(alpha = 0.22f); else -> p.bgCard })
+                                            .border(1.5.dp, when { done -> p.jade; bad -> p.hanko; sel -> p.accent; else -> p.borderSubtle }, RoundedCornerShape(16.dp))
+                                            .clickable(enabled = !done && !checked) {
+                                                if (selRight == ch) { selRight = null; return@clickable }
+                                                selRight = ch
+                                                val l = selLeft
+                                                if (l != null) {
+                                                    selLeft = null; selRight = null
+                                                    handlePairMatchCheck(l, ch)
                                                 }
-                                                selLeft = null
                                             },
                                         contentAlignment = Alignment.Center,
-                                    ) { Text(meaning, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = if (done) p.jade else p.textPrimary) }
+                                    ) {
+                                        Text(label, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = if (done) p.jade else p.textPrimary, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 6.dp))
+                                    }
                                 }
                             }
+                        }
+                        if (checked) {
+                            Text(
+                                if (pairMistakes == 0) "Perfect match! +${if (ex.retry) 5 else 15} XP" else if (pairMistakes >= 2) "Matched! You’ll retry this round at the end." else "Matched! +${if (ex.retry) 5 else 15} XP",
+                                fontFamily = NotoSansJp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.5.sp,
+                                color = p.jade,
+                            )
                         }
                     }
                 }
 
                 else -> {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        if (ex.kind != "W") {
+                    // Single (S), Word (W), Kanji Reading (R), Kanji Meaning (M)
+                    val isTextOpts = ex.kind == "R" || ex.kind == "M"
+                    val showBigKanji = ex.kind == "R" || ex.kind == "M"
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            IconButton(
+                                onClick = { onSpeak(ex.speakText.ifEmpty { ex.answer }) },
+                                modifier = Modifier.size(50.dp).clip(CircleShape).background(p.accent.copy(alpha = 0.18f)).border(1.5.dp, p.accent, CircleShape),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Play sound", tint = p.accent)
+                            }
+                            Text(
+                                ex.prompt,
+                                fontFamily = NotoSerifJp,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 20.sp,
+                                color = p.textPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        if (showBigKanji) {
                             Box(
                                 modifier = Modifier
-                                    .size(168.dp)
-                                    .clip(RoundedCornerShape(32.dp))
+                                    .size(148.dp)
+                                    .clip(RoundedCornerShape(28.dp))
                                     .background(p.bgCard)
-                                    .border(1.5.dp, p.borderStrong, RoundedCornerShape(32.dp))
-                                    .clickable { onSpeak(ex.target) },
+                                    .border(1.5.dp, p.borderStrong, RoundedCornerShape(28.dp))
+                                    .clickable { onSpeak(ex.speakText.ifEmpty { ex.target }) },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(ex.target, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 84.sp, color = p.textPrimary)
-                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, tint = p.accent, modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp).size(20.dp))
+                                Text(ex.target, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 76.sp, color = p.textPrimary)
                             }
                         }
-                        Text(ex.prompt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary, textAlign = TextAlign.Center)
-                        if (ex.sub.isNotEmpty()) Text(ex.sub, fontFamily = NotoSansJp, fontSize = 14.5.sp, color = p.textSecondary)
 
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(4.dp))
+
+                        val cols = if (ex.options.size == 2) 2 else 2
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                            ex.options.chunked(2).forEach { pair ->
+                            ex.options.chunked(cols).forEach { rowOpts ->
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    pair.forEach { opt ->
-                                        val isRight = opt == ex.answer; val isPicked = chosen == opt
+                                    rowOpts.forEach { opt ->
+                                        val isRight = opt == ex.answer
+                                        val isSelected = selectedOpt == opt
+                                        val bg = when {
+                                            checked && isRight -> p.jade.copy(alpha = 0.22f)
+                                            checked && isSelected && !isRight -> p.hanko.copy(alpha = 0.22f)
+                                            !checked && isSelected -> p.accent.copy(alpha = 0.22f)
+                                            else -> p.bgElevated
+                                        }
+                                        val borderCol = when {
+                                            checked && isRight -> p.jade
+                                            checked && isSelected && !isRight -> p.hanko
+                                            !checked && isSelected -> p.accent
+                                            else -> p.borderStrong
+                                        }
+                                        val textSize = when {
+                                            ex.kind == "M" -> 16.sp
+                                            ex.kind == "R" -> 22.sp
+                                            ex.kind == "W" -> 26.sp
+                                            ex.isTwoWay -> 56.sp
+                                            else -> 40.sp
+                                        }
+                                        val cardH = if (ex.isTwoWay) 136.dp else if (isTextOpts) 74.dp else 94.dp
                                         Box(
-                                            Modifier.weight(1f).height(76.dp).clip(RoundedCornerShape(18.dp))
-                                                .background(when { chosen == null -> p.bgElevated; isRight -> p.jade.copy(alpha = 0.22f); isPicked -> p.hanko.copy(alpha = 0.22f); else -> p.bgCard })
-                                                .border(if (chosen != null && isRight) 2.dp else 1.dp, if (chosen != null && isRight) p.jade else if (isPicked) p.hanko else p.borderStrong, RoundedCornerShape(18.dp))
-                                                .clickable(enabled = chosen == null) {
-                                                    chosen = opt
-                                                    val ok = opt == ex.answer
-                                                    if (!isRetry) {
-                                                        if (ok) okCount++ else retryQueue.add(ex)
-                                                        store.recordCharResult(ex.target.take(1), ok, confusedWith = if (!ok) opt.take(1) else null)
-                                                    }
-                                                    onSpeak(if (ex.kind == "W") ex.answer else ex.target)
-                                                },
+                                            Modifier.weight(1f).height(cardH).clip(RoundedCornerShape(18.dp))
+                                                .background(bg)
+                                                .border(if (isSelected || (checked && isRight)) 2.dp else 1.dp, borderCol, RoundedCornerShape(18.dp))
+                                                .clickable(enabled = !checked) { selectedOpt = opt }
+                                                .padding(horizontal = 8.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            Text(opt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = if (chosen != null && isRight) p.jade else p.textPrimary, textAlign = TextAlign.Center)
+                                            Text(
+                                                opt,
+                                                fontFamily = if (ex.kind == "M") NotoSansJp else NotoSerifJp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = textSize,
+                                                color = if (checked && isRight) p.jade else if (checked && isSelected && !isRight) p.hanko else p.textPrimary,
+                                                textAlign = TextAlign.Center,
+                                            )
                                         }
                                     }
+                                    repeat(cols - rowOpts.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                        }
+
+                        if (checked) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background((if (wasOk) p.jade else p.hanko).copy(alpha = 0.14f))
+                                    .border(1.dp, (if (wasOk) p.jade else p.hanko).copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    if (feedbackExtra.isNotEmpty()) "$feedbackMain — $feedbackExtra" else feedbackMain,
+                                    fontFamily = NotoSansJp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.5.sp,
+                                    color = if (wasOk) p.jade else p.hanko,
+                                )
+                                if (retryNote) {
+                                    Text("You’ll see this one again at the end.", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
                                 }
                             }
                         }
@@ -544,102 +936,287 @@ private fun RoadLessonFullScreen(
             }
         }
 
-        // Pinned Thumb-Zone Bottom Action Bar
-        val canProceed = when (ex.kind) {
-            "T" -> true
-            "P" -> pairComplete
-            else -> chosen != null
+        // Pinned Bottom Action Bar: CHECK (for choice questions before grading) -> CONTINUE
+        val isChoice = ex.kind in listOf("S", "W", "R", "M")
+        val ctaLabel = when {
+            !checked && isChoice -> "CHECK"
+            idx + 1 >= queue.size -> "FINISH LESSON"
+            else -> "CONTINUE"
         }
-        val ctaText = when {
-            ex.kind == "T" && traceComplete -> "Continue →"
-            ex.kind == "T" -> "Skip for now →"
-            idx + 1 >= queue.size && retryQueue.isEmpty() -> "Finish Lesson →"
-            else -> "Continue →"
+        val ctaEnabled = if (!checked && isChoice) selectedOpt != null else checked
+        val ctaColor = when {
+            checked && wasOk -> p.jade
+            checked && !wasOk -> p.hanko
+            else -> p.accent
         }
         TactileButton(
-            text = ctaText,
-            onClick = {
-                if (ex.kind == "T" && !traceComplete && !isRetry) retryQueue.add(ex)
-                advance()
-            },
+            text = ctaLabel,
+            onClick = { if (!checked && isChoice) checkChoice() else advance() },
             modifier = Modifier.fillMaxWidth(),
-            containerColor = if (ex.kind == "T" && !traceComplete) p.bgCard else if (traceComplete || chosen != null && chosen == ex.answer || pairComplete) p.jade else p.accent,
-            contentColor = if (ex.kind == "T" && !traceComplete) p.textSecondary else p.onAccent,
-            borderColor = if (ex.kind == "T" && !traceComplete) p.borderSubtle else null,
+            containerColor = ctaColor,
+            contentColor = p.onAccent,
             height = 56.dp,
             fontSize = 15,
-            enabled = canProceed,
+            enabled = ctaEnabled,
         )
     }
 }
 
 @Composable
-private fun MixupDuelFullScreen(
-    pair: Pair<String, String>,
+private fun MixupsPickerFullScreen(
     script: String,
     repo: StudyRepository,
     store: ProgressStore,
-    onSpeak: (String) -> Unit,
-    onDone: () -> Unit,
-    onClose: () -> Unit,
+    onPickPair: (MixupPairEntry) -> Unit,
+    onBack: () -> Unit,
 ) {
     val p = LocalStudioPalette.current
-    val rounds = remember(pair) { List(6) { if (it % 2 == 0) pair.first else pair.second }.shuffled() }
-    var idx by remember { mutableIntStateOf(0) }
-    var chosen by remember(idx) { mutableStateOf<String?>(null) }
-    val target = rounds[idx]
-    val clue = if (script == "kanji") repo.kanjiMap[target]?.meaning?.split(";")?.firstOrNull()?.trim() ?: target else repo.toRomaji(target)
-
-    LaunchedEffect(idx) { onSpeak(target) }
+    val _v = store.version
+    val yours = remember(script, _v, repo.loaded) { store.mixupsForTab(script, repo, minSlips = 2) }
+    val seeds = remember(script, _v, repo.loaded) { store.seedLookalikePairs(script, repo).take(12) }
 
     Column(
-        modifier = Modifier.fillMaxSize().background(p.bgCanvas).statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(p.bgCanvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            IconButton(onClick = onClose, modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp))) {
-                Icon(Icons.Rounded.Close, contentDescription = "Close Duel", tint = p.textPrimary)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp)),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = p.textPrimary)
             }
-            Box(Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(999.dp)).background(p.bgCard)) {
-                Box(Modifier.fillMaxWidth((idx + 1f) / rounds.size).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(p.hanko))
-            }
-            StatusPill("DUEL ${idx + 1}/6", textColor = p.hanko)
+            Text("Letters you mix up", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary)
         }
-        Column(modifier = Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Text("Which one is “$clue”?", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 26.sp, color = p.textPrimary, textAlign = TextAlign.Center)
-            Spacer(Modifier.height(24.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                listOf(pair.first, pair.second).forEach { opt ->
-                    val ok = opt == target
-                    Box(
-                        Modifier.weight(1f).height(150.dp).clip(RoundedCornerShape(24.dp))
-                            .background(when { chosen == null -> p.bgCard; ok -> p.jade.copy(alpha = 0.22f); chosen == opt -> p.hanko.copy(alpha = 0.22f); else -> p.bgCard })
-                            .border(2.dp, when { chosen == null -> p.borderStrong; ok -> p.jade; chosen == opt -> p.hanko; else -> p.borderSubtle }, RoundedCornerShape(24.dp))
-                            .clickable(enabled = chosen == null) {
-                                chosen = opt
-                                store.recordCharResult(target, opt == target, confusedWith = if (opt != target) opt else null)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) { Text(opt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 68.sp, color = p.textPrimary) }
+
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (yours.isNotEmpty()) {
+                item {
+                    Text("Pairs you have slipped on. Pick one for a head-to-head drill.", fontFamily = NotoSansJp, fontSize = 13.sp, color = p.textSecondary)
+                }
+                items(yours) { pair ->
+                    MixupPairCard(pair, script, repo, onClick = { onPickPair(pair) })
+                }
+            }
+            if (seeds.isNotEmpty()) {
+                item {
+                    Spacer(Modifier.height(6.dp))
+                    Text("LOOK-ALIKES WORTH A DRILL", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.sakura)
+                    Text("You know both of these and they are easy to mix up. Drill them before they trip you.", fontFamily = NotoSansJp, fontSize = 13.sp, color = p.textSecondary)
+                }
+                items(seeds) { pair ->
+                    MixupPairCard(pair, script, repo, onClick = { onPickPair(pair) })
+                }
+            }
+            if (yours.isEmpty() && seeds.isEmpty()) {
+                item {
+                    Text(
+                        if (script == "kanji") "Nothing to drill yet. Look-alike kanji appear here once you have practised both, and your own slips will show up too."
+                        else "No mix-ups yet. Keep practising and this will fill in on its own.",
+                        fontFamily = NotoSansJp,
+                        fontSize = 14.sp,
+                        color = p.textMuted,
+                    )
                 }
             }
         }
-        TactileButton(
-            text = if (idx + 1 >= rounds.size) "Done ✓" else "Continue →",
-            onClick = { if (idx + 1 >= rounds.size) onDone() else idx++ },
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = p.accent,
-            contentColor = p.onAccent,
-            height = 56.dp,
-            fontSize = 15,
-            enabled = chosen != null,
+    }
+}
+
+@Composable
+private fun MixupPairCard(
+    pair: MixupPairEntry,
+    script: String,
+    repo: StudyRepository,
+    onClick: () -> Unit,
+) {
+    val p = LocalStudioPalette.current
+    val ma = repo.roadCharMeta(pair.a, script)
+    val mb = repo.roadCharMeta(pair.b, script)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(p.bgElevated)
+            .border(1.dp, if (pair.seed) p.accent.copy(alpha = 0.45f) else p.hanko.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(pair.a, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = p.textPrimary)
+        Text("⇄", fontSize = 18.sp, color = p.hanko)
+        Text(pair.b, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = p.textPrimary)
+        Text("${ma.sub} / ${mb.sub}", fontFamily = NotoSansJp, fontSize = 13.sp, color = p.textSecondary, modifier = Modifier.weight(1f))
+        StatusPill(
+            label = if (pair.seed) "look-alike" else "×${pair.slips}",
+            textColor = if (pair.seed) p.accent else p.hanko,
+            borderColor = (if (pair.seed) p.accent else p.hanko).copy(alpha = 0.5f),
         )
     }
 }
 
-private fun List<StrokePoint>.toFPath(scale: Float): Path = Path().apply {
-    forEachIndexed { i, pt -> if (i == 0) moveTo(pt.x * scale, pt.y * scale) else lineTo(pt.x * scale, pt.y * scale) }
+@Composable
+private fun RoadSummaryFullScreen(
+    summary: RoadSummary,
+    repo: StudyRepository,
+    onSpeak: (String) -> Unit,
+    onContinue: () -> Unit,
+    onDrillSuggested: (MixupPairEntry) -> Unit,
+    onPracticeAgain: () -> Unit,
+) {
+    val p = LocalStudioPalette.current
+    var animateBars by remember(summary) { mutableStateOf(false) }
+    LaunchedEffect(summary) { delay(120); animateBars = true }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(p.bgCanvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                when {
+                    summary.drill -> "Mix-up drill complete!"
+                    summary.review -> "Review complete!"
+                    else -> "Lesson complete!"
+                },
+                fontFamily = NotoSerifJp,
+                fontWeight = FontWeight.Bold,
+                fontSize = 26.sp,
+                color = p.textPrimary,
+                textAlign = TextAlign.Center,
+            )
+
+            summary.mixOutcome?.let { mo ->
+                val msg = when {
+                    mo.cleared && mo.clean -> "Nice. You no longer mix these two up."
+                    mo.cleared -> "Much better. This pair is off your list for now."
+                    mo.improved -> "Getting better. Drill it again soon (${mo.left} left)."
+                    else -> "Still shaky. Drill it again soon (${mo.left} left)."
+                }
+                Text(
+                    msg,
+                    fontFamily = NotoSansJp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = if (mo.cleared) p.jade else p.warn,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background((if (mo.cleared) p.jade else p.warn).copy(alpha = 0.14f))
+                        .border(1.dp, (if (mo.cleared) p.jade else p.warn).copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                )
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SummaryStatCard("+${summary.xpEarned}", "XP earned", p.gold, Modifier.weight(1f))
+                SummaryStatCard("${summary.accuracyPct}%", "Accuracy", p.jade, Modifier.weight(1f))
+                SummaryStatCard("${summary.results.size}", "Characters", p.accent, Modifier.weight(1f))
+            }
+
+            Text("PROGRESS", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.textMuted, modifier = Modifier.fillMaxWidth())
+
+            summary.results.forEach { r ->
+                val meta = repo.roadCharMeta(r.ch, summary.tab)
+                val targetPct = (if (animateBars) r.after else r.before) / 5f
+                val animPct by animateFloatAsState(targetPct, animationSpec = tween(600), label = "bar")
+                val gainLabel = when {
+                    summary.drill -> if (summary.mixOutcome?.cleared == true) "Cleared ✓" else "Keep drilling"
+                    r.credited -> "+1"
+                    r.refreshed -> "Refreshed ↻"
+                    r.slipped -> "−1 · review again"
+                    r.after >= 5 && r.before >= 5 -> "Mastered"
+                    else -> "Keep practising"
+                }
+                val gainCol = when {
+                    r.credited || r.refreshed || (summary.drill && summary.mixOutcome?.cleared == true) -> p.jade
+                    r.slipped -> p.hanko
+                    r.after >= 5 -> p.gold
+                    else -> p.textSecondary
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(p.bgElevated)
+                        .border(1.dp, if (r.after >= 5) p.gold.copy(alpha = 0.6f) else p.borderSubtle, RoundedCornerShape(16.dp))
+                        .clickable { onSpeak(meta.speak) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(r.ch, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 30.sp, color = if (r.after >= 5) p.gold else p.textPrimary)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                            Text("${meta.sub} · ${r.after}/5", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textPrimary)
+                            Text(gainLabel, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = gainCol)
+                        }
+                        Box(Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(999.dp)).background(p.bgCard)) {
+                            Box(Modifier.fillMaxWidth(animPct).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(if (r.after >= 5) p.gold else p.jade))
+                        }
+                        r.nextDueDays?.let { d ->
+                            Text(if (d == 0) "review due now" else "review in ${d}d", fontFamily = NotoSansJp, fontSize = 11.5.sp, color = p.textMuted)
+                        }
+                    }
+                }
+            }
+        }
+
+        TactileButton("CONTINUE", onContinue, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 54.dp, fontSize = 15)
+        summary.suggestedPair?.let { sp ->
+            TactileButton(
+                text = "⇄ ${if (sp.seed) "Drill look-alikes" else "Drill your mix-up"}: ${sp.a} ⇄ ${sp.b}",
+                onClick = { onDrillSuggested(sp) },
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = p.hanko.copy(alpha = 0.14f),
+                contentColor = p.hanko,
+                borderColor = p.hanko.copy(alpha = 0.5f),
+                height = 46.dp,
+                fontSize = 13,
+            )
+        }
+        TactileButton(
+            text = "Practice Again",
+            onClick = onPracticeAgain,
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = p.bgCard,
+            contentColor = p.textPrimary,
+            borderColor = p.borderSubtle,
+            height = 46.dp,
+            fontSize = 13,
+        )
+    }
 }
-private fun List<Offset>.toFOffPath(): Path = Path().apply {
-    forEachIndexed { i, pt -> if (i == 0) moveTo(pt.x, pt.y) else lineTo(pt.x, pt.y) }
+
+@Composable
+private fun SummaryStatCard(value: String, label: String, color: androidx.compose.ui.graphics.Color, modifier: Modifier) {
+    val p = LocalStudioPalette.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(p.bgElevated)
+            .border(1.dp, p.borderSubtle, RoundedCornerShape(16.dp))
+            .padding(vertical = 14.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(value, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = color)
+        Text(label, fontFamily = NotoSansJp, fontSize = 11.5.sp, color = p.textMuted)
+    }
 }

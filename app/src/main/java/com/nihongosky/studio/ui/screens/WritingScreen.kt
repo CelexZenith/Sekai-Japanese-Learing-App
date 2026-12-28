@@ -1,13 +1,11 @@
 package com.nihongosky.studio.ui.screens
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -23,16 +21,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -99,6 +100,8 @@ fun WritingScreen(
     val animProgress = remember { Animatable(0f) }
     var animStrokeIdx by remember { mutableIntStateOf(-1) }
     var playTrigger by remember { mutableIntStateOf(0) }
+    val shakeOffset = remember { Animatable(0f) }
+    val density = LocalDensity.current
 
     val componentColors = remember(repo.loaded) {
         repo.strokeColorsHex.mapNotNull { runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull() }
@@ -118,10 +121,12 @@ fun WritingScreen(
             val dur = (480f / store.writeSpeed.coerceAtLeast(0.5f)).toInt().coerceIn(180, 1200)
             for (i in glyph.strokes.indices) {
                 animStrokeIdx = i
+                val sLen = StrokeGrader.strokeLength(glyph.strokes[i])
+                val dur = (maxOf(260f, sLen * 13f) / store.writeSpeed.coerceAtLeast(0.5f)).toInt().coerceIn(180, 1400)
                 animProgress.snapTo(0f)
-                animProgress.animateTo(1f, tween(dur, easing = LinearEasing))
+                animProgress.animateTo(1f, tween(dur, easing = FastOutSlowInEasing))
                 doneCount = i + 1
-                delay(100)
+                delay((120f / store.writeSpeed.coerceAtLeast(0.5f)).toLong().coerceAtLeast(60L))
             }
             animStrokeIdx = -1
             statusMsg = "Done! Switch to Trace → Hint → Blank."
@@ -148,6 +153,7 @@ fun WritingScreen(
                 drillMode = ""
                 mode = it
                 doneCount = 0
+                animStrokeIdx = -1
                 showHintStroke = false
                 if (it == "watch") playTrigger++
             },
@@ -213,132 +219,181 @@ fun WritingScreen(
             StatusPill("Pick ▾", textColor = p.accent, onClick = { showPicker = true })
         }
 
-        // Unobstructed Square KanjiVG Interactive Canvas
+        // Smooth KanjiVG Cubic-Bézier Interactive Canvas (zero offset, 120Hz coalesced input!)
+        val boardPadDp = 12.dp
+        val boardPadPx = with(density) { boardPadDp.toPx() }
+        val shakePx = with(density) { 4.5.dp.toPx() }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
+                .graphicsLayer { translationX = shakeOffset.value * shakePx }
                 .clip(RoundedCornerShape(24.dp))
                 .background(p.bgCard)
                 .border(1.5.dp, p.borderStrong, RoundedCornerShape(24.dp))
-                .pointerInput(currentChar, mode, doneCount, totalStrokes, drillMode) {
-                    if (glyph == null || totalStrokes == 0) return@pointerInput
-                    detectDragGestures(
-                        onDragStart = { start -> badFlash = emptyList(); livePoints = listOf(start) },
-                        onDrag = { change, _ -> change.consume(); livePoints = livePoints + change.position },
-                        onDragEnd = {
-                            if (doneCount < totalStrokes && livePoints.size >= 3) {
-                                val padPx = 12.dp.toPx()
-                                val inner = (size.width - padPx * 2).coerceAtLeast(1f)
-                                val adj = livePoints.map { Offset(it.x - padPx, it.y - padPx) }
-                                val verdict = StrokeGrader.judge(adj, inner, glyph.strokes, doneCount, strictReversal = false)
-                                if (verdict == StrokeVerdict.OK) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    doneCount++; rowMisses = 0; showHintStroke = false
-                                    if (doneCount >= totalStrokes) {
-                                        store.recordWriteSession(currentChar, mistakes)
-                                        onToast("$currentChar complete ($mistakes misses) · +${if (mistakes <= 1) 12 else 5} XP")
-                                        statusMsg = "Clean! Box updated."
-                                        if (drillMode.isNotEmpty() && drillQueue.isNotEmpty()) {
-                                            val w = drillQueue[drillIdx].first
-                                            if (drillSubIdx + 1 < w.length) {
-                                                drillSubIdx++
-                                                currentChar = w[drillSubIdx].toString()
-                                            } else if (drillIdx + 1 < drillQueue.size) {
-                                                drillIdx++; drillSubIdx = 0
-                                                currentChar = drillQueue[drillIdx].first[0].toString()
-                                                onSpeak(drillQueue[drillIdx].first)
-                                            } else {
-                                                drillMode = ""
-                                                onToast("Drill complete!")
-                                            }
+                .smoothTraceInput(
+                    key = "$currentChar|$mode|$drillMode",
+                    key2 = Pair(doneCount, rowMisses),
+                    enabled = glyph != null && totalStrokes > 0 && mode != "watch",
+                    padPx = boardPadPx,
+                    minStep109 = 0.5f,
+                    onStrokeStart = { start ->
+                        badFlash = emptyList()
+                        livePoints = listOf(start)
+                    },
+                    onStrokePoint = { pt ->
+                        livePoints = livePoints + pt
+                    },
+                    onStrokeEnd = { drawnPts, drawLen109, inner ->
+                        val g = glyph
+                        if (g != null && doneCount < totalStrokes) {
+                            val expLen = StrokeGrader.strokeLength(g.strokes[doneCount])
+                            if (drawLen109 < 1.6f && expLen >= 14f) {
+                                livePoints = emptyList()
+                                return@smoothTraceInput
+                            }
+                            val ptsForJudge = if (drawnPts.size < 3) {
+                                drawnPts + List(3 - drawnPts.size) { drawnPts.last() }
+                            } else drawnPts
+                            val verdict = StrokeGrader.judge(ptsForJudge, inner, g.strokes, doneCount, strictReversal = false)
+                            if (verdict == StrokeVerdict.OK) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                doneCount++; rowMisses = 0; showHintStroke = false
+                                if (doneCount >= totalStrokes) {
+                                    store.recordWriteSession(currentChar, mistakes)
+                                    onToast("$currentChar complete ($mistakes misses) · +${if (mistakes <= 1) 12 else 5} XP")
+                                    statusMsg = "Clean! Box updated."
+                                    if (drillMode.isNotEmpty() && drillQueue.isNotEmpty()) {
+                                        val w = drillQueue[drillIdx].first
+                                        if (drillSubIdx + 1 < w.length) {
+                                            drillSubIdx++
+                                            currentChar = w[drillSubIdx].toString()
+                                        } else if (drillIdx + 1 < drillQueue.size) {
+                                            drillIdx++; drillSubIdx = 0
+                                            currentChar = drillQueue[drillIdx].first[0].toString()
+                                            onSpeak(drillQueue[drillIdx].first)
+                                        } else {
+                                            drillMode = ""
+                                            onToast("Drill complete!")
                                         }
-                                    } else {
-                                        statusMsg = StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
                                     }
                                 } else {
-                                    mistakes++; rowMisses++; badFlash = livePoints
-                                    statusMsg = if (rowMisses >= 3) {
-                                        doneCount++; rowMisses = 0
-                                        "Auto-revealed after 3 misses — keep going!"
-                                    } else StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
-                                    scope.launch { delay(380); badFlash = emptyList() }
+                                    statusMsg = StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
+                                }
+                            } else {
+                                mistakes++; rowMisses++; badFlash = drawnPts
+                                statusMsg = if (rowMisses >= 3) {
+                                    doneCount++; rowMisses = 0
+                                    "Auto-revealed after 3 misses — keep going!"
+                                } else StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
+                                scope.launch {
+                                    shakeOffset.snapTo(1f)
+                                    shakeOffset.animateTo(-0.75f, tween(55))
+                                    shakeOffset.animateTo(0.45f, tween(55))
+                                    shakeOffset.animateTo(0f, tween(60))
+                                }
+                                scope.launch { delay(360); badFlash = emptyList() }
+                            }
+                        }
+                        livePoints = emptyList()
+                    },
+                    onStrokeCancel = { livePoints = emptyList() },
+                ),
+        ) {
+            val partIndices = glyph?.partIndices.orEmpty()
+            key(glyph?.ch) {
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(boardPadDp)
+                        .drawWithCache {
+                        val sc = size.width / 109f
+                        val cachedPaths = glyph?.let { buildGlyphStrokePaths(it, sc) }.orEmpty()
+                        val pathMeasure = PathMeasure()
+                        val partialPath = Path()
+                        val crossDash = PathEffect.dashPathEffect(floatArrayOf(3f * sc, 3f * sc))
+                        val guideDash = PathEffect.dashPathEffect(floatArrayOf(2.4f * sc, 2.2f * sc))
+                        val ghostStroke = Stroke(3.0f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        val nextStroke = Stroke(2.8f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = guideDash)
+                        val solidStroke = Stroke(3.2f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        val liveStroke = Stroke(2.8f * sc, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        val textPaint = android.graphics.Paint().apply {
+                            color = android.graphics.Color.WHITE
+                            textSize = 4.6f * sc
+                            textAlign = android.graphics.Paint.Align.CENTER
+                            isFakeBoldText = true
+                            isAntiAlias = true
+                        }
+                        val strokes = glyph?.strokes.orEmpty()
+                        onDrawBehind {
+                            drawLine(p.borderSubtle, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), 0.8f * sc, pathEffect = crossDash)
+                            drawLine(p.borderSubtle, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 0.8f * sc, pathEffect = crossDash)
+
+                            // Ghost outlines (exact cubic Bézier curves!)
+                            cachedPaths.forEachIndexed { idx, path ->
+                                val showGuide = when {
+                                    idx < doneCount -> false
+                                    mode == "blank" -> showHintStroke && idx == doneCount
+                                    mode == "hint" -> showHintStroke && idx == doneCount
+                                    else -> true
+                                }
+                                if (showGuide) {
+                                    val isNext = idx == doneCount
+                                    drawPath(
+                                        path = path,
+                                        color = if (isNext && mode != "watch") p.accent.copy(alpha = 0.72f) else p.textPrimary.copy(alpha = 0.20f),
+                                        style = if (isNext && mode != "watch") nextStroke else ghostStroke,
+                                    )
                                 }
                             }
-                            livePoints = emptyList()
-                        },
-                        onDragCancel = { livePoints = emptyList() },
-                    )
-                },
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize().padding(12.dp)) {
-                val scale = size.width / 109f
-                val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 10f))
-                drawLine(p.borderSubtle, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), 1.4.dp.toPx(), pathEffect = dash)
-                drawLine(p.borderSubtle, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 1.4.dp.toPx(), pathEffect = dash)
 
-                val strokeBase = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                val strokes = glyph?.strokes.orEmpty()
+                            // Completed strokes (component-colored in Watch mode, crisp solid in practice!)
+                            for (i in 0 until minOf(doneCount, cachedPaths.size)) {
+                                val ci = partIndices.getOrElse(i) { i }
+                                val col = if (mode == "watch") componentColors[ci % componentColors.size] else p.jade
+                                drawPath(cachedPaths[i], color = col, style = solidStroke)
+                            }
 
-                // Ghost outlines
-                strokes.forEachIndexed { idx, pts ->
-                    val showGuide = when {
-                        idx < doneCount -> false
-                        mode == "blank" -> showHintStroke && idx == doneCount
-                        mode == "hint" -> showHintStroke && idx == doneCount
-                        else -> true
-                    }
-                    if (showGuide) {
-                        val isNext = idx == doneCount
-                        drawPath(
-                            path = pts.toWPath(scale),
-                            color = if (isNext && mode != "watch") p.sakura.copy(alpha = 0.45f) else p.textPrimary.copy(alpha = 0.16f),
-                            style = Stroke(if (isNext) 6.5.dp.toPx() else 5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = if (isNext) null else dash),
-                        )
-                    }
-                }
+                            // Smooth PathMeasure arc-length animation for Watch mode!
+                            if (animStrokeIdx in cachedPaths.indices) {
+                                val full = cachedPaths[animStrokeIdx]
+                                pathMeasure.setPath(full, forceClosed = false)
+                                val len = pathMeasure.length
+                                partialPath.reset()
+                                if (len > 0f && pathMeasure.getSegment(0f, len * animProgress.value, partialPath, startWithMoveTo = true)) {
+                                    val ci = partIndices.getOrElse(animStrokeIdx) { animStrokeIdx }
+                                    val col = componentColors[ci % componentColors.size]
+                                    drawPath(partialPath, color = col, style = solidStroke)
+                                }
+                            }
 
-                // Completed strokes (component-colored in Watch mode, Jade in practice!)
-                for (i in 0 until minOf(doneCount, strokes.size)) {
-                    val col = if (mode == "watch") componentColors[i % componentColors.size] else p.jade
-                    drawPath(strokes[i].toWPath(scale), color = col, style = strokeBase)
-                }
+                            // Numbered start badges / directional start arrow in Trace & Hint modes
+                            if (store.showStrokeNumbers) {
+                                strokes.forEachIndexed { i, pts ->
+                                    val showNum = mode == "watch" || i <= doneCount || (mode == "hint" && i == doneCount)
+                                    if (showNum && (mode != "blank" || showHintStroke)) {
+                                        val st = pts.first()
+                                        val cx = st.x * sc; val cy = st.y * sc
+                                        drawCircle(if (i == doneCount) p.hanko else p.bgElevated.copy(alpha = 0.92f), 3.6f * sc, Offset(cx, cy))
+                                        drawContext.canvas.nativeCanvas.drawText("${i + 1}", cx, cy + 1.65f * sc, textPaint)
+                                    }
+                                }
+                            } else if (doneCount in strokes.indices && animStrokeIdx < 0 && mode != "blank") {
+                                drawStartArrowBadge(
+                                    pts = strokes[doneCount],
+                                    scale = sc,
+                                    fillColor = p.accent,
+                                    arrowColor = p.onAccent,
+                                    radiusUnits = 3.6f,
+                                )
+                            }
 
-                // Animated active stroke
-                if (animStrokeIdx in strokes.indices) {
-                    val pts = strokes[animStrokeIdx]
-                    val maxIdx = (pts.size * animProgress.value).toInt().coerceAtLeast(1)
-                    val col = componentColors[animStrokeIdx % componentColors.size]
-                    drawPath(pts.take(maxIdx).toWPath(scale), color = col, style = strokeBase)
-                }
-
-                // Numbered start badges (toggleable!)
-                if (store.showStrokeNumbers) {
-                    val textPaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.WHITE
-                        textSize = 11.dp.toPx()
-                        textAlign = android.graphics.Paint.Align.CENTER
-                        isFakeBoldText = true
-                        isAntiAlias = true
-                    }
-                    strokes.forEachIndexed { i, pts ->
-                        val showNum = mode == "watch" || i <= doneCount || (mode == "hint" && i == doneCount)
-                        if (showNum) {
-                            val st = pts.first()
-                            val cx = st.x * scale; val cy = st.y * scale
-                            drawCircle(if (i == doneCount) p.hanko else p.bgElevated.copy(alpha = 0.9f), 9.dp.toPx(), Offset(cx, cy))
-                            drawContext.canvas.nativeCanvas.drawText("${i + 1}", cx, cy + 4.dp.toPx(), textPaint)
+                            // Smooth quadratic-Bézier user ink (pixel-exact under finger!)
+                            if (badFlash.size >= 2) drawPath(buildSmoothInkPath(badFlash), color = p.hanko.copy(alpha = 0.8f), style = liveStroke)
+                            if (livePoints.isNotEmpty()) drawPath(buildSmoothInkPath(livePoints), color = p.accent, style = liveStroke)
                         }
-                    }
-                } else if (doneCount in strokes.indices && animStrokeIdx < 0 && mode != "blank") {
-                    val st = strokes[doneCount].first()
-                    val c = Offset(st.x * scale, st.y * scale)
-                    drawCircle(p.hanko.copy(alpha = 0.28f), 12.dp.toPx(), c)
-                    drawCircle(p.hanko, 6.dp.toPx(), c)
-                }
-
-                if (badFlash.size >= 2) drawPath(badFlash.toWOffPath(), color = p.hanko.copy(alpha = 0.72f), style = strokeBase)
-                if (livePoints.size >= 2) drawPath(livePoints.toWOffPath(), color = p.sakura, style = strokeBase)
+                    },
+                )
             }
         }
 
@@ -415,13 +470,6 @@ fun WritingScreen(
     if (showPicker) {
         CharacterPickerSheet(repo, store, group, currentChar, { group = it }, { currentChar = it; drillMode = ""; showPicker = false }, { showPicker = false })
     }
-}
-
-private fun List<StrokePoint>.toWPath(scale: Float): Path = Path().apply {
-    forEachIndexed { idx, pt -> if (idx == 0) moveTo(pt.x * scale, pt.y * scale) else lineTo(pt.x * scale, pt.y * scale) }
-}
-private fun List<Offset>.toWOffPath(): Path = Path().apply {
-    forEachIndexed { idx, pt -> if (idx == 0) moveTo(pt.x, pt.y) else lineTo(pt.x, pt.y) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

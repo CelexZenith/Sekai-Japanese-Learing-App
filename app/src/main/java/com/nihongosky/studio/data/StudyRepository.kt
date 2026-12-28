@@ -108,7 +108,11 @@ class StudyRepository(private val context: Context) {
                         val el = ke.opt(i)
                         when (el) {
                             is JSONArray -> if (el.length() >= 2) add(el.optString(0) to el.optString(1))
-                            is JSONObject -> add(el.optString("w", el.optString("jp")) to el.optString("g", el.optString("en")))
+                            is JSONObject -> {
+                                val s = el.optString("s").ifEmpty { el.optString("w", el.optString("jp")) }
+                                val g = el.optString("g").ifEmpty { el.optString("en") }
+                                if (s.isNotEmpty()) add(s to g)
+                            }
                             is String -> add(el to toRomaji(el))
                         }
                     }
@@ -183,6 +187,7 @@ class StudyRepository(private val context: Context) {
 
     private fun loadStrokes() {
         val root = readJson("strokes.json")
+        val svgRoot = runCatching { readJson("strokes_svg.json") }.getOrNull()
         val map = LinkedHashMap<String, StrokeGlyph>(root.length())
         val keys = root.keys()
         while (keys.hasNext()) {
@@ -199,7 +204,22 @@ class StudyRepository(private val context: Context) {
                 }
                 if (pts.isNotEmpty()) strokes.add(pts)
             }
-            if (strokes.isNotEmpty()) map[ch] = StrokeGlyph(ch, strokes)
+            val svgObj = svgRoot?.optJSONObject(ch)
+            val svgPaths = svgObj?.optJSONArray("s").toStringList()
+            val pArr = svgObj?.optJSONArray("p") ?: obj.optJSONArray("p")
+            val partIndices = buildList {
+                if (pArr != null) {
+                    for (i in 0 until pArr.length()) add(pArr.optInt(i, i))
+                }
+            }
+            if (strokes.isNotEmpty()) {
+                map[ch] = StrokeGlyph(
+                    ch = ch,
+                    strokes = strokes,
+                    svgPaths = if (svgPaths.size == strokes.size) svgPaths else emptyList(),
+                    partIndices = if (partIndices.size == strokes.size) partIndices else List(strokes.size) { it },
+                )
+            }
         }
         strokesMap = map
     }
@@ -444,30 +464,48 @@ class StudyRepository(private val context: Context) {
     fun toRomaji(input: String): String {
         if (input.isEmpty()) return ""
         romajiExceptions[input.trim()]?.let { return it }
-        val sb = StringBuilder()
         val norm = input.map { kataToHira(it) }.joinToString("")
+        val sb = StringBuilder()
         var i = 0
+        var dbl = false
         while (i < norm.length) {
             val ch = norm[i]
-            if (ch == 'っ' && i + 1 < norm.length) {
-                val nxt = yoonMap[norm.substring(i + 1, minOf(i + 3, norm.length))] ?: kanaToRomaji[norm[i + 1].toString()]
-                if (!nxt.isNullOrEmpty()) sb.append(if (nxt[0] == 'c') 't' else nxt[0])
+            val nxt = norm.getOrNull(i + 1)
+            if (ch == 'っ') {
+                dbl = true
                 i++
                 continue
             }
-            if (i + 1 < norm.length) {
-                val y = yoonMap[norm.substring(i, i + 2)]
-                if (y != null) { sb.append(y); i += 2; continue }
+            if (ch == 'ー') {
+                if (sb.isNotEmpty()) sb.append(sb.last())
+                i++
+                continue
             }
-            val single = kanaToRomaji[ch.toString()]
-            when {
-                single != null -> sb.append(single)
-                ch == 'ー' && sb.isNotEmpty() -> sb.append(sb.last())
-                else -> sb.append(ch)
+            var r: String?
+            val yoon = if (nxt != null) yoonMap[nxt.toString()] else null
+            val base = kanaToRomaji[ch.toString()]
+            if (yoon != null && base != null && base.endsWith('i')) {
+                r = if (base == "shi" || base == "chi" || base == "ji") {
+                    base.dropLast(1) + yoon.drop(1)
+                } else {
+                    base.dropLast(1) + yoon
+                }
+                i += 2
+            } else {
+                r = base
+                i++
             }
-            i++
+            if (r == null) {
+                sb.append(ch)
+                dbl = false
+                continue
+            }
+            if (dbl && r.isNotEmpty()) {
+                r = (if (r[0] == 'c') 't' else r[0]) + r
+                dbl = false
+            }
+            sb.append(r)
         }
-        // Labial assimilation: nb/nm/np -> mb/mm/mp
         return sb.toString()
             .replace("nb", "mb")
             .replace("nm", "mm")
@@ -609,106 +647,434 @@ class StudyRepository(private val context: Context) {
             .distinct()
     }
 
-    fun voicedPartner(ch: String): String? {
-        val vi = vBase.indexOf(ch)
-        if (vi >= 0 && vi < vDak.length) return vDak[vi].toString()
-        val di = vDak.indexOf(ch)
-        if (di >= 0 && di < vBase.length) return vBase[di].toString()
-        val si = sBase.indexOf(ch)
-        if (si >= 0 && si < sDak.length) return sDak[si].toString()
-        return null
+    fun voicedPartner(ch: String): String? = voicedPartners(ch, if (ch.any { it.code in 0x30A1..0x30F6 }) "kata" else "hira").firstOrNull()
+
+    fun voicedPartners(ch: String, script: String): List<String> {
+        if (script != "hira" && script != "kata") return emptyList()
+        if (ch.isEmpty()) return emptyList()
+        val h = kataToHira(ch[0])
+        val out = mutableListOf<Char>()
+        vBase.indexOf(h).takeIf { it >= 0 && it < vDak.length }?.let { out.add(vDak[it]) }
+        sBase.indexOf(h).takeIf { it >= 0 && it < sDak.length }?.let { out.add(sDak[it]) }
+        vDak.indexOf(h).takeIf { it >= 0 && it < vBase.length }?.let { out.add(vBase[it]) }
+        sDak.indexOf(h).takeIf { it >= 0 && it < sBase.length }?.let { out.add(sBase[it]) }
+        return out.map { c -> if (script == "kata" && c.code in 0x3041..0x3096) (c.code + 0x60).toChar().toString() else c.toString() }
+    }
+
+    fun isLookalikePair(a: String, b: String): Boolean =
+        kanjiLookalikes.any { it.contains(a) && it.contains(b) }
+
+    data class RoadCharMeta(val label: String, val sub: String, val reading: String, val full: String, val speak: String)
+
+    fun roadCharMeta(ch: String, script: String): RoadCharMeta {
+        if (script != "kanji") {
+            val r = if (ch == "を" || ch == "ヲ") "o" else toRomaji(ch)
+            return RoadCharMeta(label = r, sub = r, reading = r, full = r, speak = ch)
+        }
+        val ki = kanjiMap[ch]
+        val m = (ki?.meaning ?: "").split(";", ",", "(").firstOrNull()?.trim().orEmpty()
+        val rdRaw = (ki?.kun?.ifEmpty { ki.on } ?: "").split("、", ",", " ").firstOrNull().orEmpty()
+        val rd = rdRaw.replace("-", "").replace(".", "")
+        val label = m.ifEmpty { rd }.ifEmpty { ch }
+        val sub = if (m.isNotEmpty()) m else rd
+        val speak = rd.ifEmpty { ch }.replace("(", "").replace(")", "").replace("（", "").replace("）", "")
+        return RoadCharMeta(label = label, sub = sub, reading = rd, full = ki?.meaning.orEmpty(), speak = speak)
+    }
+
+    private fun weightedPick(pool: List<String>, count: Int, weightOf: (String) -> Float): List<String> {
+        val rem = pool.toMutableList()
+        val out = mutableListOf<String>()
+        while (out.size < count && rem.isNotEmpty()) {
+            val total = rem.sumOf { weightOf(it).toDouble() }.coerceAtLeast(0.001)
+            var r = Math.random() * total
+            var pickIdx = rem.lastIndex
+            for (i in rem.indices) {
+                r -= weightOf(rem[i]).toDouble()
+                if (r <= 0.0) { pickIdx = i; break }
+            }
+            out.add(rem.removeAt(pickIdx))
+        }
+        return out
     }
 
     /**
-     * FULL Roadmap Lesson Generator matching jroad.js:
-     * Mixes Single-char (S), LIVE KanjiVG Tracing (T), Multi-char Word w/ KATA_EXTRA (W),
-     * Matching Pairs w/ voiced partners (P), Kanji Reading (R) & Kanji Meaning (M)!
+     * Exact focus-set selection from jroad.js chooseFocus():
+     * - LEARN: 2–3 random unmastered letters (2.5× due boost × up to 2.5× weak boost)
+     * - Tile click: clicked letter + 1–2 unlearned neighbors (fallback: other unlearned, then mastered neighbors)
+     * - REVIEW: most overdue letters first (top 8), weighted by weakBoost
      */
+    fun chooseRoadFocus(
+        script: String,
+        store: ProgressStore,
+        clicked: String? = null,
+        review: Boolean = false,
+    ): List<String> {
+        val main = if (script == "kanji") orderedKanji.map { it.ch } else flatKana(script, includeDakuten = false)
+        val dak = if (script == "kanji") emptyList() else flatKana(script, includeDakuten = true).filter { it !in main }
+        val all = main + dak
+        if (all.isEmpty()) return emptyList()
+        val n = if (Math.random() < 0.5) 2 else 3
+
+        if (review) {
+            val due = all.filter { store.isCharDue(it) }.sortedBy { store.daysUntilDue(it) }.toMutableList()
+            if (due.size < 2) {
+                due.addAll(all.filter { store.charLevel(it) > 0 && it !in due })
+            }
+            val top = due.take(8)
+            return if (top.isNotEmpty()) weightedPick(top, minOf(n, top.size)) { store.weakBoost(it) } else emptyList()
+        }
+
+        if (!clicked.isNullOrEmpty() && clicked in all) {
+            val out = mutableListOf(clicked)
+            val group = when {
+                clicked in main -> main
+                clicked in dak -> dak
+                else -> all
+            }
+            val idx = group.indexOf(clicked)
+            val near = buildList {
+                for (d in 1..6) {
+                    group.getOrNull(idx - d)?.let { add(it) }
+                    group.getOrNull(idx + d)?.let { add(it) }
+                }
+            }
+            val cands = (near.filter { store.charLevel(it) < 5 }.shuffled() +
+                all.filter { it !in near && store.charLevel(it) < 5 }.shuffled() +
+                near.shuffled())
+            for (c in cands) {
+                if (out.size >= n) break
+                if (c != clicked && c !in out) out.add(c)
+            }
+            return out
+        }
+
+        val pool = main.filter { store.charLevel(it) < 5 }
+            .ifEmpty { all.filter { store.charLevel(it) < 5 } }
+            .ifEmpty { main.ifEmpty { all } }
+        return weightedPick(pool, minOf(n, pool.size)) { ch ->
+            (if (store.isCharDue(ch)) 2.5f else 1f) * store.weakBoost(ch)
+        }
+    }
+
+    private data class RoadWord(val surface: String, val reading: String, val romaji: String, val gloss: String, val combo: Boolean = false)
+
+    private fun roadWordBank(script: String): List<RoadWord> {
+        val out = mutableListOf<RoadWord>()
+        val seen = HashSet<String>()
+        val noise = Regex("[〜~…・\\sA-Za-z0-9]")
+        val src = buildList {
+            addAll(allWords)
+            if (script == "kata") {
+                kataExtra.forEach { (w, g) -> add(WordEntry(w, w, g, "loan")) }
+            }
+        }
+        for (w in src) {
+            if (w.surface.isEmpty() || w.reading.isEmpty() || !seen.add(w.surface)) continue
+            if (noise.containsMatchIn(w.surface)) continue
+            if (w.tag.contains(" of ")) continue
+            val okScript = when (script) {
+                "hira" -> w.surface.length in 2..4 && w.surface.all { it.code in 0x3041..0x3096 }
+                "kata" -> w.surface.length in 2..4 && w.surface.all { it.code in 0x30A1..0x30F6 || it == 'ー' }
+                else -> w.surface.length in 2..4 && w.surface.any { isKanji(it) }
+            }
+            if (!okScript) continue
+            val ro = toRomaji(if (script == "kanji") w.reading else w.surface)
+            if (ro.isEmpty() || ro.any { it.code > 127 }) continue
+            val gloss = w.gloss.split(";", "(").firstOrNull()?.trim().orEmpty()
+            out.add(RoadWord(w.surface, w.reading, ro, gloss))
+        }
+        return out
+    }
+
+    private fun comboWords(focus: List<String>, script: String): List<RoadWord> {
+        val f = focus.take(3)
+        val seen = HashSet<String>()
+        val out = mutableListOf<RoadWord>()
+        fun push(chars: List<String>) {
+            val s = chars.joinToString("")
+            if (!seen.add(s)) return
+            val ro = toRomaji(s).takeIf { it.isNotEmpty() && it.all { c -> c.code <= 127 } }
+                ?: chars.joinToString("") { roadCharMeta(it, script).label }
+            out.add(RoadWord(s, s, ro, "", combo = true))
+        }
+        fun perms(arr: List<String>): List<List<String>> {
+            if (arr.size <= 1) return listOf(arr)
+            val res = mutableListOf<List<String>>()
+            arr.forEachIndexed { i, x ->
+                perms(arr.filterIndexed { j, _ -> j != i }).forEach { p -> res.add(listOf(x) + p) }
+            }
+            return res
+        }
+        if (f.size >= 2) perms(f).forEach { push(it.take(2)) }
+        if (f.size == 3) perms(f).forEach { push(it) }
+        f.forEach { push(listOf(it, it)) }
+        if (f.size >= 2) f.forEachIndexed { i, c -> push(listOf(c, f[(i + 1) % f.size], c)) }
+        val sh = out.shuffled()
+        return sh.filter { it.surface.toSet().size == it.surface.length } + sh.filter { it.surface.toSet().size != it.surface.length }
+    }
+
+    private fun wordDistractors(word: RoadWord, pool: List<String>, script: String, swapMap: Map<String, String>?, store: ProgressStore): List<String> {
+        val chars = word.surface.map { it.toString() }
+        val opts = mutableListOf(word.surface)
+        val seen = hashSetOf(word.surface)
+        fun add(cand: String): Boolean {
+            if (cand.isEmpty() || cand.length != word.surface.length || !seen.add(cand)) return false
+            if (script != "kanji" && toRomaji(cand) == word.romaji) return false
+            opts.add(cand)
+            return true
+        }
+        var swaps = 0
+        chars.forEachIndexed { i, c ->
+            val partner = swapMap?.get(c) ?: store.confusedPartnersFor(c).firstOrNull { it in pool }
+            if (partner != null && swaps < 2) {
+                val cp = chars.toMutableList()
+                cp[i] = partner
+                if (add(cp.joinToString(""))) swaps++
+            }
+        }
+        if (chars.size > 1) add(chars.asReversed().joinToString(""))
+        if (chars.size > 2) add((chars.drop(1) + chars.first()).joinToString(""))
+        var tries = 0
+        while (opts.size < 4 && tries++ < 120) {
+            val cp = chars.toMutableList()
+            var idx = (Math.random() * cp.size).toInt()
+            if (script == "kanji" && cp[idx].none { isKanji(it) }) {
+                val ki = cp.indexOfFirst { it.any { c -> isKanji(c) } }
+                if (ki >= 0) idx = ki
+            }
+            val sims = lookalikesFor(cp[idx], script).filter { it in pool }
+            val rep = if (sims.isNotEmpty() && Math.random() < 0.5) sims.random() else pool.random()
+            if (rep == cp[idx]) continue
+            cp[idx] = rep
+            add(cp.joinToString(""))
+        }
+        while (opts.size < 4) {
+            val pad = (0 until word.surface.length).joinToString("") { pool.randomOrNull() ?: chars[it] }
+            if (!add(pad)) break
+        }
+        return opts.shuffled()
+    }
+
+    /**
+     * FULL jroad.js Lesson Plan Generator (11–12 exercises, MIN_Q = 10):
+     * - Kana:   S, T, S, T, W, P, S, T, W, S, W!
+     * - Kanji:  S, T, R, T, W, P, M, T, W, R, W!, M
+     * - Mix-up: S2, T, S2, T, W, P, S, S2, W, S, W!
+     */
+    fun buildRoadLessonPlan(
+        script: String,
+        store: ProgressStore,
+        clicked: String? = null,
+        review: Boolean = false,
+        confusePair: Pair<String, String>? = null,
+    ): RoadLessonPlan? {
+        val isKanji = script == "kanji"
+        val all = if (isKanji) orderedKanji.map { it.ch } else flatKana(script, includeDakuten = true)
+        if (all.isEmpty()) return null
+
+        val drill = confusePair != null && confusePair.first in all && confusePair.second in all
+        val focus = if (drill) listOf(confusePair!!.first, confusePair.second)
+        else chooseRoadFocus(script, store, clicked, review)
+        if (focus.isEmpty()) return null
+
+        val swapMap = if (drill) mapOf(confusePair!!.first to confusePair.second, confusePair.second to confusePair.first) else null
+        val fSet = focus.toSet()
+        val allowed = (fSet + all.filter { store.charLevel(it) > 0 }).toSet()
+
+        fun makeSingle(ch: String, twoWay: Boolean): RoadExercise {
+            val m = roadCharMeta(ch, script)
+            val usedLabels = hashSetOf(m.label)
+            val distractors = mutableListOf<String>()
+            fun take(c: String?) {
+                if (distractors.size >= 3 || c == null || c == ch || c in distractors || c !in all) return
+                val lbl = roadCharMeta(c, script).label
+                if (!usedLabels.add(lbl)) return
+                distractors.add(c)
+            }
+            val partner = swapMap?.get(ch)
+            if (partner != null) take(partner)
+            val prompt = if (isKanji) "Select the kanji for “${m.label}”" else "Select the correct character for “${m.label}”"
+            if (twoWay && distractors.isNotEmpty()) {
+                return RoadExercise(
+                    kind = "S", target = ch, prompt = prompt, sub = "", answer = ch,
+                    options = (listOf(ch) + distractors).shuffled(),
+                    chars = listOf(ch), speakText = m.speak, isTwoWay = true, tab = script,
+                )
+            }
+            store.confusedPartnersFor(ch).filter { it in all }.take(2).forEach { take(it) }
+            val sims = lookalikesFor(ch, script).filter { it in all }.shuffled().take(2)
+            sims.forEach { take(it) }
+            val idx = all.indexOf(ch)
+            val near = buildList {
+                for (d in 1..4) {
+                    all.getOrNull(idx - d)?.let { add(it) }
+                    all.getOrNull(idx + d)?.let { add(it) }
+                }
+            }.shuffled().take(3)
+            near.forEach { take(it) }
+            all.shuffled().forEach { take(it) }
+            return RoadExercise(
+                kind = "S", target = ch, prompt = prompt, sub = "", answer = ch,
+                options = (listOf(ch) + distractors).shuffled(),
+                chars = listOf(ch), speakText = m.speak, tab = script,
+            )
+        }
+
+        val readingPool = if (isKanji) all.map { roadCharMeta(it, "kanji").reading }.filter { it.isNotEmpty() }.distinct() else emptyList()
+        fun makeReading(ch: String): RoadExercise? {
+            val m = roadCharMeta(ch, "kanji")
+            if (m.reading.isEmpty()) return null
+            val isKataR = m.reading.any { it.code in 0x30A1..0x30F6 }
+            val pool = readingPool.filter { it != m.reading }
+            val sameKind = pool.filter { r -> (r.any { it.code in 0x30A1..0x30F6 } == isKataR) && kotlin.math.abs(r.length - m.reading.length) <= 1 }.shuffled()
+            val d = (sameKind + pool.shuffled()).distinct().take(3)
+            if (d.size < 3) return null
+            return RoadExercise(
+                kind = "R", target = ch, prompt = "What is the reading of this kanji?", sub = "",
+                answer = m.reading, options = (listOf(m.reading) + d).shuffled(),
+                chars = listOf(ch), speakText = m.speak, extraInfo = m.full.ifEmpty { m.label }, tab = "kanji",
+            )
+        }
+
+        fun makeMeaning(ch: String): RoadExercise? {
+            val m = roadCharMeta(ch, "kanji")
+            if (m.label.isEmpty() || m.label == ch) return null
+            val seenL = hashSetOf(m.label)
+            val d = mutableListOf<String>()
+            for (c in all.shuffled()) {
+                if (d.size >= 3 || c == ch) continue
+                val l = roadCharMeta(c, "kanji").label
+                if (l.isEmpty() || l == c || !seenL.add(l)) continue
+                d.add(l)
+            }
+            if (d.size < 3) return null
+            return RoadExercise(
+                kind = "M", target = ch, prompt = "What does this kanji mean?", sub = "",
+                answer = m.label, options = (listOf(m.label) + d).shuffled(),
+                chars = listOf(ch), speakText = m.speak, extraInfo = m.reading, tab = "kanji",
+            )
+        }
+
+        // Words strictly built from focus + already learned letters (t1), fallback t2 (kanji) or comboWords (kana)
+        val wb = roadWordBank(script)
+        val t1 = mutableListOf<RoadWord>()
+        val t2 = mutableListOf<RoadWord>()
+        for (w in wb) {
+            val cs = w.surface.map { it.toString() }
+            if (cs.none { it in fSet }) continue
+            val inside = cs.all { c -> if (isKanji) (c.none { isKanji(it) } || c in allowed) else c in allowed }
+            if (inside) t1.add(w) else if (isKanji) t2.add(w)
+        }
+        t1.shuffle(); t2.shuffle()
+        val combos = if (isKanji) emptyList() else comboWords(focus, script)
+        val usedWords = HashSet<String>()
+        fun nextWord(prefer: String): RoadWord? {
+            val lists = if (isKanji) listOf(t1, t2) else listOf(t1, combos)
+            for (lst in lists) {
+                val fresh = lst.filter { it.surface !in usedWords }
+                if (fresh.isEmpty()) continue
+                val picked = fresh.firstOrNull { it.surface.contains(prefer) } ?: fresh.first()
+                usedWords.add(picked.surface)
+                return picked
+            }
+            return null
+        }
+
+        fun makeWord(prefer: String, hard: Boolean): RoadExercise? {
+            val w = nextWord(prefer) ?: return null
+            val inWord = w.surface.map { it.toString() }.filter { it in fSet }.distinct().ifEmpty { listOf(prefer) }
+            return RoadExercise(
+                kind = "W", target = w.surface, prompt = "Select the correct characters for “${w.romaji}”",
+                sub = if (w.gloss.isNotEmpty()) w.gloss else "",
+                answer = w.surface, options = wordDistractors(w, all, script, swapMap, store),
+                chars = inWord, speakText = w.reading.ifEmpty { w.surface },
+                hard = hard, romaji = w.romaji, gloss = w.gloss, tab = script,
+            )
+        }
+
+        fun makePairs(): RoadExercise? {
+            val chars = focus.toMutableList()
+            val labels = focus.map { roadCharMeta(it, script).label }.toMutableSet()
+            if (!isKanji) {
+                for (c in focus.shuffled()) {
+                    for (v in voicedPartners(c, script)) {
+                        val lb = roadCharMeta(v, script).label
+                        if (chars.size < 4 && v !in chars && labels.add(lb)) {
+                            chars.add(v)
+                        }
+                    }
+                }
+            }
+            val seenL = HashSet<String>()
+            val finalChars = chars.filter { seenL.add(roadCharMeta(it, script).label) }
+            if (finalChars.size < 2) return null
+            val pairs = finalChars.map { c -> c to roadCharMeta(c, script).label }
+            val focusInPairs = focus.filter { it in finalChars }
+            return RoadExercise(
+                kind = "P", target = focus.first(), prompt = "Tap the matching pairs",
+                sub = "", answer = "", pairs = pairs,
+                chars = focusInPairs.ifEmpty { finalChars }, speakText = "", tab = script,
+            )
+        }
+
+        val plan = when {
+            drill -> listOf("S2", "T", "S2", "T", "W", "P", "S", "S2", "W", "S", "W!")
+            isKanji -> listOf("S", "T", "R", "T", "W", "P", "M", "T", "W", "R", "W!", "M")
+            else -> listOf("S", "T", "S", "T", "W", "P", "S", "T", "W", "S", "W!")
+        }
+        var sc = 0; var tc = 0; var wc = 0; var rc = 0; var mc = 0
+        val queue = mutableListOf<RoadExercise>()
+        for (slot in plan) {
+            var ex: RoadExercise? = when {
+                slot == "T" && tc < focus.size -> {
+                    val tch = focus[tc++]
+                    if (strokesMap.containsKey(tch)) {
+                        val m = roadCharMeta(tch, script)
+                        RoadExercise(
+                            kind = "T", target = tch, prompt = "Trace the character",
+                            sub = m.label, answer = tch, chars = listOf(tch),
+                            speakText = m.speak, tab = script,
+                        )
+                    } else null
+                }
+                slot == "R" -> makeReading(focus[rc++ % focus.size])
+                slot == "M" -> makeMeaning(focus[mc++ % focus.size])
+                slot == "P" -> makePairs()
+                slot == "W" || slot == "W!" -> makeWord(focus[wc++ % focus.size], slot == "W!")
+                else -> null
+            }
+            if (ex == null) {
+                val sch = focus[sc++ % focus.size]
+                ex = makeSingle(sch, twoWay = (slot == "S2"))
+            }
+            queue.add(ex)
+        }
+        while (queue.size < 10) {
+            queue.add(makeSingle(focus[sc++ % focus.size], twoWay = false))
+        }
+        for (c in focus) {
+            if (queue.none { it.kind == "S" && it.target == c }) {
+                val pos = 1 + (Math.random() * queue.size).toInt().coerceAtMost(queue.size - 1)
+                queue.add(pos, makeSingle(c, twoWay = false))
+            }
+        }
+        // Tag the last real word question as hard
+        val lastW = queue.indexOfLast { it.kind == "W" }
+        if (lastW >= 0) {
+            for (i in queue.indices) {
+                if (queue[i].kind == "W") queue[i] = queue[i].copy(hard = (i == lastW))
+            }
+        }
+        val pk = if (drill) listOf(confusePair!!.first, confusePair.second).sorted().joinToString("|") else null
+        return RoadLessonPlan(tab = script, focus = focus, queue = queue, review = review, drill = drill, pairKey = pk)
+    }
+
+    /** Backwards-compatible wrapper for any caller expecting List<RoadExercise>. */
     fun buildRoadLesson(
         focus: List<String>,
         script: String,
         store: ProgressStore,
-    ): List<RoadExercise> {
-        val isKanji = script == "kanji"
-        val pool = if (isKanji) orderedKanji.map { it.ch } else flatKana(script, includeDakuten = false)
-        val out = mutableListOf<RoadExercise>()
-
-        fun distractorsFor(ch: String, wantMeaning: Boolean = false): List<String> {
-            val personal = store.confusedPartnersFor(ch)
-            val sim = lookalikesFor(ch, script)
-            val candChars = (personal + sim + pool.shuffled()).filter { it != ch }.distinct()
-            if (isKanji && wantMeaning) {
-                return candChars.mapNotNull { kanjiMap[it]?.meaning?.split(";", ",")?.firstOrNull()?.trim() }
-                    .distinct().take(3)
-            }
-            return candChars.map { if (isKanji) (kanjiMap[it]?.kun?.ifEmpty { kanjiMap[it]?.on } ?: it) else toRomaji(it) }
-                .distinct().take(3)
-        }
-
-        for (ch in focus.take(3)) {
-            if (isKanji) {
-                val kj = kanjiMap[ch]
-                val reading = kj?.kun?.split(",", "、", " ")?.firstOrNull()?.ifEmpty { kj.on } ?: toRomaji(ch)
-                val meaning = kj?.meaning?.split(";", ",")?.firstOrNull()?.trim() ?: ch
-                // Kanji Reading MCQ
-                val rOpts = (listOf(reading) + distractorsFor(ch, false).filter { it != reading }).distinct().take(4).shuffled()
-                out.add(RoadExercise("R", ch, "How is this kanji read?", kj?.on?.let { "On: $it" } ?: "", reading, rOpts))
-                // Kanji Meaning MCQ
-                val mOpts = (listOf(meaning) + distractorsFor(ch, true).filter { it != meaning }).distinct().take(4).shuffled()
-                out.add(RoadExercise("M", ch, "What does this kanji mean?", "Kanji · ${kj?.strokeCount ?: 0} strokes", meaning, mOpts))
-            } else {
-                val ro = toRomaji(ch)
-                val opts = (listOf(ro) + distractorsFor(ch).filter { it != ro }).distinct().take(4).shuffled()
-                out.add(RoadExercise("S", ch, "Which sound is this?", "Tap audio to listen", ro, opts))
-            }
-
-            // LIVE KanjiVG Stroke Tracing exercise right inside Roadmap!
-            if (strokesMap.containsKey(ch)) {
-                val sub = if (isKanji) {
-                    val k = kanjiMap[ch]
-                    "${k?.meaning ?: ""} · ${strokesMap[ch]?.strokes?.size ?: 0} strokes"
-                } else "Trace “${toRomaji(ch)}” following the dot & direction"
-                out.add(RoadExercise("T", ch, "Write $ch", sub, ch))
-            }
-        }
-
-        // Multi-char Word Recognition (book lexicon + 153 KATA_EXTRA loanwords!)
-        if (!isKanji && focus.isNotEmpty()) {
-            val anchor = focus.first()
-            val wordHit = if (script == "kata") {
-                kataExtra.firstOrNull { it.first.contains(anchor) }
-                    ?: allWords.firstOrNull { it.surface.contains(anchor) && it.surface.length in 2..6 }?.let { it.surface to it.gloss }
-            } else {
-                allWords.firstOrNull { it.surface.contains(anchor) && it.surface.length in 2..6 && it.surface.none { c -> isKanji(c) } }
-                    ?.let { it.surface to it.gloss }
-            }
-            if (wordHit != null) {
-                val (word, gloss) = wordHit
-                val look = lookalikesFor(anchor, script).firstOrNull() ?: pool.firstOrNull { it != anchor } ?: anchor
-                val wOpts = (listOf(word, word.replaceFirst(anchor, look)) + allWords.filter { it.surface.length in 2..5 && it.surface != word }.shuffled().take(2).map { it.surface })
-                    .distinct().take(4).shuffled()
-                out.add(RoadExercise("W", word, "Which word means “$gloss”?", "Watch out for look-alikes!", word, wOpts))
-            }
-        }
-
-        // Matching Pairs exercise (kana includes voiced/semi-voiced partners!)
-        val pairSeed = buildList {
-            for (c in focus) {
-                add(c)
-                if (!isKanji) voicedPartner(c)?.let { add(it) }
-            }
-            addAll(pool.filter { it !in focus }.shuffled())
-        }.distinct().take(4)
-        if (pairSeed.size >= 3) {
-            val pairs = pairSeed.map { c ->
-                val right = if (isKanji) (kanjiMap[c]?.meaning?.split(";", ",")?.firstOrNull()?.trim() ?: c) else toRomaji(c)
-                c to right
-            }
-            out.add(RoadExercise("P", focus.first(), "Tap matching pairs", "Connect left and right", "", pairs = pairs))
-        }
-
-        return out.take(12)
-    }
+    ): List<RoadExercise> = buildRoadLessonPlan(script, store, clicked = focus.firstOrNull())?.queue.orEmpty()
 
     fun buildParticleQuestions(count: Int = 10, prioritizedJps: List<String> = emptyList()): List<ClozeQuestion> {
         val targets = particles.ifEmpty { listOf("は", "が", "を", "に", "で", "へ", "も", "と", "の", "か") }

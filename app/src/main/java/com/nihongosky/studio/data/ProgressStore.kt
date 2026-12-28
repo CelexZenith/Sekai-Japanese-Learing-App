@@ -110,6 +110,9 @@ class ProgressStore(context: Context) {
     val mineDeck = mutableStateMapOf<String, FlashcardItem>()
     val weakWords = mutableStateMapOf<String, Int>()
     val mixups = mutableStateMapOf<String, Int>() // "a|b" -> count
+    val snoozedPairs = mutableStateMapOf<String, Long>() // "a|b" -> epochDay until snooze expires
+    val charStatsOk = mutableStateMapOf<String, Float>() // lifetime first-attempt ok (faded > 40)
+    val charStatsTot = mutableStateMapOf<String, Float>() // lifetime first-attempt tot (faded > 40)
     val particleOk = mutableStateMapOf<String, Int>()
     val particleTotal = mutableStateMapOf<String, Int>()
     val missedClozeJps = mutableStateMapOf<String, Boolean>()
@@ -172,20 +175,254 @@ class ProgressStore(context: Context) {
     fun applyDecay(): Int {
         val now = System.currentTimeMillis()
         var slipped = 0
-        val days = intArrayOf(0, 1, 3, 7, 14, 30)
         charMap.keys.toList().forEach { ch ->
             val rec = charMap[ch] ?: return@forEach
-            if (rec.level > 1 && rec.dueMs > 0L) {
-                val grace = days[rec.level] * 86_400_000L
-                if (now > rec.dueMs + grace) {
-                    val newLv = (rec.level - 1).coerceAtLeast(1)
-                    charMap[ch] = rec.copy(level = newLv, dueMs = now + days[newLv] * 86_400_000L)
+            var lv = rec.level
+            if (lv < 2 || rec.dueMs <= 0L) return@forEach
+            var due = rec.dueMs
+            var guard = 0
+            while (lv >= 2 && guard++ < 6) {
+                val ivlMs = intervalDaysAt(ch, lv) * 86_400_000L
+                val lastPractised = due - ivlMs
+                if (now - lastPractised >= 2L * ivlMs) {
+                    lv--
+                    val newIvlMs = intervalDaysAt(ch, lv) * 86_400_000L
+                    due = lastPractised + 2L * ivlMs + newIvlMs
                     slipped++
-                }
+                } else break
+            }
+            if (lv != rec.level) {
+                charMap[ch] = rec.copy(level = lv.coerceAtLeast(1), dueMs = due)
             }
         }
         if (slipped > 0) persistChars()
         return slipped
+    }
+
+    private fun intervalDaysAt(ch: String, lv: Int): Int {
+        if (lv <= 0) return 0
+        val base = intArrayOf(0, 1, 3, 7, 14, 30)[lv.coerceIn(0, 5)]
+        val ease = (charMap[ch]?.ease ?: 1.0f).coerceIn(0.4f, 2.5f)
+        return maxOf(1, kotlin.math.round(base * ease).toInt())
+    }
+
+    fun charEase(ch: String): Float = (charMap[ch]?.ease ?: 1.0f).coerceIn(0.4f, 2.5f)
+
+    fun charAccuracy(ch: String): Float? {
+        val tot = charStatsTot[ch] ?: 0f
+        if (tot < 3f) return null
+        val ok = charStatsOk[ch] ?: 0f
+        return (ok / tot).coerceIn(0f, 1f)
+    }
+
+    /** 1× for solid letters, up to 2.5× for shaky ones (matching jroad.js weakBoost). */
+    fun weakBoost(ch: String): Float {
+        val acc = charAccuracy(ch) ?: return 1f
+        return 1f + 1.5f * (1f - acc)
+    }
+
+    fun daysUntilDue(ch: String): Int {
+        val rec = charMap[ch] ?: return Int.MAX_VALUE
+        if (rec.level <= 0 || rec.dueMs <= 0L) return Int.MAX_VALUE
+        val diff = rec.dueMs - System.currentTimeMillis()
+        return kotlin.math.ceil(diff / 86_400_000.0).toInt()
+    }
+
+    private fun updateEase(ch: String, acc: Float): Float {
+        var e = charEase(ch)
+        e = when {
+            acc >= 0.9f -> minOf(2.5f, e * 1.15f + 0.05f)
+            acc >= 0.7f -> e
+            acc >= 0.5f -> e * 0.9f
+            else -> e * 0.75f
+        }
+        return (kotlin.math.round(e.coerceIn(0.4f, 2.5f) * 1000f) / 1000f)
+    }
+
+    private fun addCharStats(ch: String, ok: Int, tot: Int) {
+        var newOk = (charStatsOk[ch] ?: 0f) + ok
+        var newTot = (charStatsTot[ch] ?: 0f) + tot
+        if (newTot > 40f) {
+            newOk *= 0.5f
+            newTot *= 0.5f
+        }
+        charStatsOk[ch] = newOk
+        charStatsTot[ch] = newTot
+    }
+
+    /** Records a confusion slip without mutating character bars (jroad.js recordConfusion). */
+    fun recordConfusion(right: String, picked: String) {
+        if (right.isEmpty() || picked.isEmpty() || right == picked) return
+        val cur = charMap[right] ?: CharMastery()
+        val shrunkEase = (kotlin.math.round((cur.ease * 0.93f).coerceIn(0.4f, 2.5f) * 1000f) / 1000f)
+        charMap[right] = cur.copy(ease = shrunkEase)
+        val pk = listOf(right, picked).sorted().joinToString("|")
+        mixups[pk] = (mixups[pk] ?: 0) + 1
+        // Cap stored pairs at 40 (drop weakest)
+        if (mixups.size > 40) {
+            val drop = mixups.entries.minByOrNull { it.value }?.key
+            if (drop != null) mixups.remove(drop)
+        }
+        persistChars()
+        persistIntMap("mixups", mixups)
+    }
+
+    /**
+     * Commits a completed Roadmap lesson (deferred until lesson end — quitting awards nothing!).
+     * Matches jroad.js renderSummary rules 1:1.
+     */
+    fun commitRoadLesson(
+        tab: String,
+        focus: List<String>,
+        perCharStats: Map<String, Pair<Int, Int>>, // ch -> (ok, tot) on first attempt
+        review: Boolean,
+        drill: Boolean,
+        pairKey: String?,
+        mixErrs: Int,
+        isLookalikeSeed: Boolean,
+        xpEarned: Int,
+        origCount: Int,
+        okCount: Int,
+        repo: StudyRepository,
+    ): RoadSummary {
+        val now = System.currentTimeMillis()
+        val todayEpoch = now / 86_400_000L
+        val results = focus.map { ch ->
+            val (ok, tot) = perCharStats[ch] ?: (0 to 0)
+            val acc = if (tot > 0) ok.toFloat() / tot.toFloat() else 0f
+            val cur = charMap[ch] ?: CharMastery()
+            val before = cur.level.coerceIn(0, 5)
+            val good = ok >= 1 && acc >= 0.5f
+            val nextEase = if (tot > 0) updateEase(ch, acc) else cur.ease
+            if (tot > 0) addCharStats(ch, ok, tot)
+
+            var after = before
+            var credited = false
+            var refreshed = false
+            var slipped = false
+            var touchDue = false
+
+            when {
+                review -> {
+                    if (good) {
+                        refreshed = true
+                        touchDue = true
+                    } else if (before >= 2) {
+                        after = before - 1
+                        slipped = true
+                        touchDue = true
+                    }
+                }
+                drill -> {
+                    if (good) touchDue = true
+                }
+                else -> {
+                    if (before < 5 && good) {
+                        after = before + 1
+                        credited = true
+                        touchDue = true
+                    } else if (good && before > 0) {
+                        touchDue = true
+                    }
+                }
+            }
+
+            val nextDue = if (touchDue && after > 0) {
+                val baseDays = intArrayOf(0, 1, 3, 7, 14, 30)[after.coerceIn(0, 5)]
+                val ivlDays = maxOf(1, kotlin.math.round(baseDays * nextEase).toInt())
+                now + ivlDays * 86_400_000L
+            } else cur.dueMs
+
+            charMap[ch] = CharMastery(
+                level = after,
+                dueMs = nextDue,
+                ease = nextEase,
+                seen = cur.seen + tot,
+                misses = cur.misses + (tot - ok).coerceAtLeast(0),
+            )
+            if (slipped && autoFlagWeak) flagWeak(ch)
+            val nextDays = if (after > 0 && nextDue > 0L) maxOf(0, daysUntilDue(ch)) else null
+            RoadCharResult(ch, before, after, credited, refreshed, slipped, nextDays, acc)
+        }
+
+        // Settle drilled mix-up / preventive look-alike pair
+        var mixOutcome: MixupOutcome? = null
+        if (drill && !pairKey.isNullOrEmpty()) {
+            val curN = mixups[pairKey] ?: 0
+            if (curN > 0) {
+                var newN = curN
+                if (mixErrs == 0) newN = 0 else if (mixErrs <= 2) newN = curN - 1
+                if (newN < 2) {
+                    mixups.remove(pairKey)
+                    mixOutcome = MixupOutcome(cleared = true, clean = mixErrs == 0)
+                } else {
+                    mixups[pairKey] = newN
+                    mixOutcome = MixupOutcome(cleared = false, clean = false, left = newN, improved = newN < curN)
+                }
+                persistIntMap("mixups", mixups)
+            } else if (isLookalikeSeed) {
+                if (mixErrs >= 2) {
+                    mixups[pairKey] = mixErrs
+                    persistIntMap("mixups", mixups)
+                    mixOutcome = MixupOutcome(cleared = false, clean = false, left = mixErrs, improved = false)
+                } else {
+                    snoozedPairs[pairKey] = todayEpoch + if (mixErrs == 0) 21L else 5L
+                    persistLongMap("snoozed_pairs", snoozedPairs)
+                    mixOutcome = MixupOutcome(cleared = true, clean = mixErrs == 0)
+                }
+            }
+        }
+
+        persistChars()
+        persistCharStats()
+        lessonsDone++
+        persistMeta()
+        recordModeActivity("road", xpEarned, 1, isProduction = true)
+        emitTrack("jtool_road", mapOf("lessons" to lessonsDone, "tab" to tab, "drill" to drill, "review" to review))
+
+        val accPct = if (origCount > 0) kotlin.math.round(100f * okCount / origCount).toInt() else 100
+        val suggested = if (!drill && !review) {
+            val fSet = focus.toSet()
+            mixupsForTab(tab, repo, minSlips = 2).firstOrNull { it.a in fSet || it.b in fSet }
+                ?: seedLookalikePairs(tab, repo).firstOrNull { it.a in fSet || it.b in fSet }
+        } else null
+        return RoadSummary(tab, results, xpEarned, accPct, review, drill, mixOutcome, suggested)
+    }
+
+    fun mixupsForTab(tab: String, repo: StudyRepository, minSlips: Int = 2): List<MixupPairEntry> {
+        val pool = if (tab == "kanji") repo.orderedKanji.map { it.ch }.toSet() else repo.flatKana(tab, includeDakuten = true).toSet()
+        return mixups.entries
+            .filter { it.value >= minSlips }
+            .mapNotNull { (k, n) ->
+                val parts = k.split("|")
+                if (parts.size == 2 && parts[0] in pool && parts[1] in pool) {
+                    MixupPairEntry(k, parts[0], parts[1], slips = n, seed = false)
+                } else null
+            }
+            .sortedByDescending { it.slips }
+    }
+
+    fun seedLookalikePairs(tab: String, repo: StudyRepository): List<MixupPairEntry> {
+        if (tab != "kanji") return emptyList()
+        val pool = repo.orderedKanji.map { it.ch }.toSet()
+        val todayEpoch = System.currentTimeMillis() / 86_400_000L
+        val seen = HashSet<String>()
+        val out = mutableListOf<MixupPairEntry>()
+        for (grp in repo.kanjiLookalikes) {
+            val cs = grp.map { it.toString() }.filter { it in pool }
+            for (i in cs.indices) {
+                for (j in i + 1 until cs.size) {
+                    val a = cs[i]; val b = cs[j]
+                    val k = listOf(a, b).sorted().joinToString("|")
+                    if (!seen.add(k)) continue
+                    if (charLevel(a) < 1 || charLevel(b) < 1) continue
+                    if ((mixups[k] ?: 0) >= 2) continue
+                    if ((snoozedPairs[k] ?: 0L) > todayEpoch) continue
+                    out.add(MixupPairEntry(k, a, b, slips = 0, seed = true))
+                }
+            }
+        }
+        return out
     }
 
     fun recordModeActivity(mode: String, xpGain: Int = 0, items: Int = 1, isProduction: Boolean = false) {
@@ -263,7 +500,7 @@ class ProgressStore(context: Context) {
     fun charLevel(ch: String): Int = charMap[ch]?.level ?: 0
     fun isCharDue(ch: String): Boolean {
         val c = charMap[ch] ?: return false
-        return c.level > 0 && System.currentTimeMillis() >= c.dueMs
+        return c.level > 0 && c.dueMs > 0L && System.currentTimeMillis() >= c.dueMs
     }
 
     fun confusedPartnersFor(ch: String): List<String> = mixups.entries
@@ -479,7 +716,8 @@ class ProgressStore(context: Context) {
         charMap.clear(); writeBoxMap.clear(); cardMap.clear()
         dailyTotal.clear(); dailyRoad.clear(); dailyWrite.clear(); dailyCards.clear(); dailyDrills.clear()
         knownWords.clear(); checkedVocab.clear(); mineDeck.clear(); weakWords.clear()
-        mixups.clear(); particleOk.clear(); particleTotal.clear(); missedClozeJps.clear()
+        mixups.clear(); snoozedPairs.clear(); charStatsOk.clear(); charStatsTot.clear()
+        particleOk.clear(); particleTotal.clear(); missedClozeJps.clear()
         doneItems.clear(); bookmarkedItems.clear(); notesMap.clear(); wrongQuizIds.clear()
         bump()
     }
@@ -509,6 +747,19 @@ class ProgressStore(context: Context) {
             "weak" -> markDirty("czb.jcards.v1", "czb.jweak.v1")
             "mixups" -> markDirty("czb.jroad.v1")
         }
+    }
+    private fun persistLongMap(key: String, map: Map<String, Long>) {
+        val o = JSONObject(); map.forEach { (k, v) -> o.put(k, v) }
+        prefs.edit().putString(key, o.toString()).apply()
+        if (key == "snoozed_pairs") markDirty("czb.jroad.v1")
+    }
+    private fun persistCharStats() {
+        val o = JSONObject()
+        charStatsTot.keys.forEach { k ->
+            o.put(k, JSONObject().put("ok", (charStatsOk[k] ?: 0f).toDouble()).put("tot", (charStatsTot[k] ?: 0f).toDouble()))
+        }
+        prefs.edit().putString("char_stats", o.toString()).apply()
+        markDirty("czb.jroad.v1")
     }
     private fun persistBoolMap(key: String, map: Map<String, Boolean>) {
         val arr = JSONArray(); map.keys.forEach { arr.put(it) }
@@ -635,13 +886,38 @@ class ProgressStore(context: Context) {
                         val lCnt = daysObj.optJSONObject(d)?.optInt("lessons", 0) ?: 0
                         if (lCnt > (dailyRoad[d] ?: 0)) dailyRoad[d] = lCnt
                     }
+                    val sObj = out.optJSONObject("s") ?: JSONObject()
+                    val allStatChars = (sObj.keys().asSequence().toSet() + charStatsTot.keys)
+                    allStatChars.forEach { ch ->
+                        val rs = sObj.optJSONObject(ch)
+                        val rOk = rs?.optDouble("ok", 0.0)?.toFloat() ?: 0f
+                        val rTot = rs?.optDouble("tot", 0.0)?.toFloat() ?: 0f
+                        val lOk = charStatsOk[ch] ?: 0f
+                        val lTot = charStatsTot[ch] ?: 0f
+                        if (rTot > lTot) {
+                            charStatsOk[ch] = rOk; charStatsTot[ch] = rTot
+                        } else if (lTot > 0f) {
+                            sObj.put(ch, JSONObject().put("ok", lOk.toDouble()).put("tot", lTot.toDouble()))
+                        }
+                    }
+                    val sdObj = out.optJSONObject("sd") ?: JSONObject()
+                    val allSd = (sdObj.keys().asSequence().toSet() + snoozedPairs.keys)
+                    allSd.forEach { k ->
+                        val rUntil = sdObj.optJSONObject(k)?.optLong("until", 0L) ?: 0L
+                        val lUntil = snoozedPairs[k] ?: 0L
+                        val best = maxOf(rUntil, lUntil)
+                        if (best > 0L) {
+                            snoozedPairs[k] = best
+                            sdObj.put(k, JSONObject().put("until", best))
+                        }
+                    }
                     xp = maxOf(xp, out.optInt("xp", 0))
                     lessonsDone = maxOf(lessonsDone, out.optInt("lessons", 0))
                     out.put("p", pObj).put("t", tObj).put("e", eObj).put("c", cObj).put("days", daysObj)
+                        .put("s", sObj).put("sd", sdObj)
                         .put("xp", xp).put("lessons", lessonsDone)
-                    if (!out.has("s")) out.put("s", JSONObject())
-                    if (!out.has("sd")) out.put("sd", JSONObject())
-                    persistChars(); persistIntMap("mixups", mixups); persistIntMap("daily_road", dailyRoad); persistMeta()
+                    persistChars(); persistCharStats(); persistLongMap("snoozed_pairs", snoozedPairs)
+                    persistIntMap("mixups", mixups); persistIntMap("daily_road", dailyRoad); persistMeta()
                 }
                 "czb.jwrite.v1" -> {
                     val kObj = out.optJSONObject("k") ?: JSONObject()
@@ -940,6 +1216,16 @@ class ProgressStore(context: Context) {
         } }
         prefs.getString("notes", null)?.let { runCatching {
             val o = JSONObject(it); o.keys().forEach { k -> notesMap[k] = o.optString(k) }
+        } }
+        prefs.getString("snoozed_pairs", null)?.let { runCatching {
+            val o = JSONObject(it); o.keys().forEach { k -> snoozedPairs[k] = o.optLong(k) }
+        } }
+        prefs.getString("char_stats", null)?.let { runCatching {
+            val o = JSONObject(it); o.keys().forEach { k ->
+                val v = o.getJSONObject(k)
+                charStatsOk[k] = v.optDouble("ok", 0.0).toFloat()
+                charStatsTot[k] = v.optDouble("tot", 0.0).toFloat()
+            }
         } }
     }
 }

@@ -33,6 +33,8 @@ object StrokeGrader {
         return cur
     }
 
+    fun strokeLength(pts: List<StrokePoint>): Float = pathLen(pts)
+
     private fun pathLen(pts: List<StrokePoint>): Float {
         var total = 0f
         for (i in 1 until pts.size) {

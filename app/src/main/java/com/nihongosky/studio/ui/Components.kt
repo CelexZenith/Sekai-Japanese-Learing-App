@@ -683,6 +683,11 @@ fun MoreMenuSheet(
     cloudSummary: String,
     cloudOnline: Boolean,
     cloudSignedIn: Boolean,
+    updateStatus: String = "",
+    hasUpdate: Boolean = false,
+    onCheckUpdate: () -> Unit = {},
+    onDownloadLatestApk: () -> Unit = {},
+    onOpenTtsSettings: () -> Unit = {},
     onSyncNow: () -> Unit,
     onSelectTheme: (String) -> Unit,
     onCycleRate: () -> Unit,
@@ -717,9 +722,33 @@ fun MoreMenuSheet(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Voice Speed", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary)
-                        Text(if (hasJapaneseVoice) "Device ja-JP TTS ready" else "Install ja-JP voice in Android TTS", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
+                        Text(if (hasJapaneseVoice) "Device ja-JP TTS ready" else "Install ja-JP voice in Android TTS", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = if (hasJapaneseVoice) p.textSecondary else p.warn)
                     }
                     StatusPill("${String.format("%.2g", speechRate)}×", textColor = p.accent)
+                }
+            }
+            if (!hasJapaneseVoice) {
+                TactileButton("Open Android TTS Settings →", onOpenTtsSettings, Modifier.fillMaxWidth(), p.warn.copy(alpha = 0.2f), p.warn, p.warn.copy(alpha = 0.55f), height = 42.dp, fontSize = 12)
+            }
+            Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = p.bgCard, border = BorderStroke(1.dp, if (hasUpdate) p.jade.copy(alpha = 0.6f) else p.borderSubtle), onClick = onCheckUpdate) {
+                Row(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("App Updates", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textPrimary)
+                        Text(updateStatus.ifEmpty { "Check for newer version (Drive direct download)" }, fontFamily = NotoSansJp, fontSize = 12.sp, color = if (hasUpdate) p.jade else p.textSecondary)
+                    }
+                    StatusPill(if (hasUpdate) "Download" else "Check", textColor = if (hasUpdate) p.jade else p.accent)
+                }
+            }
+            if (!hasUpdate) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Text(
+                        text = "Direct APK download (Google Drive) ↗",
+                        fontFamily = NotoSansJp,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        color = p.accent,
+                        modifier = Modifier.clickable(onClick = onDownloadLatestApk).padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
                 }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

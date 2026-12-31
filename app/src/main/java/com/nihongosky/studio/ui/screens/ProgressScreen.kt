@@ -48,14 +48,34 @@ fun TrialsHubView(
     val p = LocalStudioPalette.current
     var tab by remember { mutableStateOf("quiz") }
     var activeQuiz by remember { mutableStateOf<Triple<String, List<McqItem>, Int>?>(null) }
+    var quizResult by remember { mutableStateOf<Triple<String, List<McqItem>, Map<Int, Int>>?>(null) }
 
-    LaunchedEffect(activeQuiz != null) { onFullScreenChanged(activeQuiz != null) }
+    LaunchedEffect(activeQuiz != null || quizResult != null) { onFullScreenChanged(activeQuiz != null || quizResult != null) }
     DisposableEffect(Unit) { onDispose { onFullScreenChanged(false) } }
+
+    // Post-Quiz / Post-Mock Review Summary Screen!
+    val qr = quizResult
+    if (qr != null) {
+        BackHandler { quizResult = null }
+        QuizSummaryFullScreen(
+            title = qr.first,
+            questions = qr.second,
+            answers = qr.third,
+            onRetryMissed = {
+                val missed = qr.second.filterIndexed { i, q -> qr.third[i] != q.correct }
+                quizResult = null
+                if (missed.isNotEmpty()) activeQuiz = Triple("Retry Missed", missed, 0)
+            },
+            onDone = { quizResult = null },
+        )
+        return
+    }
 
     // Push Timed/Practice Quiz into a dedicated FULL-SCREEN window!
     val qz = activeQuiz
     if (qz != null) {
-        BackHandler { activeQuiz = null }
+        var confirmLeave by remember(qz) { mutableStateOf(false) }
+        BackHandler { confirmLeave = true }
         TimedQuizFullScreen(
             title = qz.first,
             questions = qz.second,
@@ -65,12 +85,30 @@ fun TrialsHubView(
             selectedWord = selectedWord,
             onSpeak = onSpeak,
             onOpenPopup = onOpenPopup,
-            onClose = { activeQuiz = null },
-            onComplete = { s, t ->
+            onClose = { confirmLeave = true },
+            onComplete = { ansMap ->
                 activeQuiz = null
-                onToast("${qz.first}: $s / $t")
+                quizResult = Triple(qz.first, qz.second, ansMap)
             },
         )
+        if (confirmLeave) {
+            AlertDialog(
+                onDismissRequest = { confirmLeave = false },
+                containerColor = p.bgElevated,
+                title = { Text("Leave ${qz.first}?", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, color = p.textPrimary) },
+                text = { Text("Your unfinished answers won’t be scored as a completed attempt.", fontFamily = NotoSansJp, color = p.textSecondary) },
+                confirmButton = {
+                    TextButton(onClick = { confirmLeave = false; activeQuiz = null }) {
+                        Text("Leave", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, color = p.hanko)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmLeave = false }) {
+                        Text("Stay", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, color = p.accent)
+                    }
+                },
+            )
+        }
         return
     }
 
@@ -117,7 +155,7 @@ fun TrialsHubView(
             }
             "mock" -> LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 112.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(repo.mockExams) { mock ->
-                    TrialCardRow(mock.title, "${mock.durationMin} min · ${mock.questionIds.size} Q · ${mock.subtitle}", p.sakura) {
+                    TrialCardRow(mock.title, "${mock.durationMin} min · ${mock.questionIds.size} Q · ${mock.totalMarks} marks${if (mock.kind.isNotEmpty()) " · ${mock.kind}" else ""}", p.sakura) {
                         val map = repo.mcqs.associateBy { it.id }
                         val qs = mock.questionIds.mapNotNull { map[it] }.ifEmpty { repo.mcqs.shuffled().take(20) }
                         activeQuiz = Triple(mock.title, qs, mock.durationMin)
@@ -158,21 +196,49 @@ fun TrialsHubView(
                     }
                     item {
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            mods.forEach { m -> StatusPill(m.take(10), if (modFilter == m) p.onAccent else p.textMuted, if (modFilter == m) p.accent else p.bgCard) { modFilter = m } }
+                            mods.forEach { m ->
+                                val chipLbl = if (m == "All") "All" else m.substringBefore(":").ifEmpty { m.take(10) }
+                                StatusPill(chipLbl, if (modFilter == m) p.onAccent else p.textMuted, if (modFilter == m) p.accent else p.bgCard) { modFilter = m }
+                            }
                         }
                     }
                     items(list) { pq ->
-                        ExerciseAccordion(pq.id, "${pq.exam} · ${pq.module} · ${pq.marks}M", pq.label, pq.questionBlocks, "", pq.solutionBlocks, expanded == pq.id, repo, store, selectedWord, onSpeak, onOpenPopup) { expanded = if (expanded == pq.id) null else pq.id }
+                        ExerciseAccordion(pq.id, "${pq.exam} · ${pq.module.substringBefore(":")} · ${pq.marks}M", pq.label, pq.questionBlocks, "", pq.solutionBlocks, expanded == pq.id, repo, store, selectedWord, onSpeak, onOpenPopup) { expanded = if (expanded == pq.id) null else pq.id }
                     }
                 }
             }
             else -> {
                 val _v = store.version
+                LaunchedEffect(repo.loaded) { if (repo.loaded) store.syncWeakFromMistakes(repo) }
+                val allParticles = repo.particles.ifEmpty { listOf("は", "が", "を", "に", "で", "へ", "も", "と", "の", "か") }
+                val triedParticles = allParticles.filter { store.particleAccuracy(it) >= 0 }.sortedBy { store.particleAccuracy(it) }
                 LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 112.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item {
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(14.dp)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Auto-flag Weak items", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary, modifier = Modifier.weight(1f))
+                            Column(Modifier.weight(1f)) {
+                                Text("Auto-flag Weak items", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary)
+                                Text("${store.wrongQuizIds.size} missed MCQs · ${store.missedClozeJps.size} missed sentences", fontFamily = NotoSansJp, fontSize = 11.5.sp, color = p.textMuted)
+                            }
                             Switch(checked = store.autoFlagWeak, onCheckedChange = { store.toggleAutoWeak() })
+                        }
+                    }
+                    if (triedParticles.isNotEmpty()) {
+                        item {
+                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(14.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("PARTICLES (WEAKEST FIRST)", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = p.accent)
+                                triedParticles.forEach { pt ->
+                                    val acc = store.particleAccuracy(pt)
+                                    val n = store.particleTotal[pt] ?: 0
+                                    val col = when { acc < 60 -> p.hanko; acc < 85 -> p.gold; else -> p.jade }
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(pt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.textPrimary, modifier = Modifier.width(24.dp))
+                                        Box(Modifier.weight(1f).height(7.dp).clip(RoundedCornerShape(999.dp)).background(p.bgSoft)) {
+                                            Box(Modifier.fillMaxWidth(acc / 100f).fillMaxHeight().background(col))
+                                        }
+                                        Text("$acc% ($n)", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = col, modifier = Modifier.width(64.dp))
+                                    }
+                                }
+                            }
                         }
                     }
                     if (store.weakWords.isEmpty()) {
@@ -256,14 +322,55 @@ fun ProgressScreen(repo: StudyRepository, store: ProgressStore, cloud: CloudClie
     val _v = store.version
     var emailInput by remember { mutableStateOf("") }
     var otpInput by remember { mutableStateOf("") }
+    var confirmReset by remember { mutableStateOf(false) }
 
     val wordsDone = store.cardMap.entries.count { it.key.startsWith("w:") && it.value.intervalDays >= 7 }
+    val wordsSeen = store.cardMap.entries.count { it.key.startsWith("w:") }
     val kanjiDone = store.cardMap.entries.count { it.key.startsWith("k:") && it.value.intervalDays >= 7 }
+    val kanjiSeen = store.cardMap.entries.count { it.key.startsWith("k:") }
     val verbsDone = store.cardMap.entries.count { it.key.startsWith("v:") && it.value.intervalDays >= 7 }
+    val verbsSeen = store.cardMap.entries.count { it.key.startsWith("v:") }
+    val mineDone = store.cardMap.entries.count { it.key.startsWith("m:") && it.value.intervalDays >= 7 }
+    val mineSeen = store.cardMap.entries.count { it.key.startsWith("m:") }
     val hiraMastered = repo.flatKana("hira", false).count { store.charLevel(it) >= 5 }
     val quizPct = if (store.quizTotal > 0) (store.quizOk * 100) / store.quizTotal else 0
     val typePct = if (store.typeTotal > 0) (store.typeOk * 100) / store.typeTotal else 0
     val rpTot = (store.recCount + store.prodCount).coerceAtLeast(1)
+    val last30Active = (0 until 30).count { (store.dailyTotal[store.todayKey(-it)] ?: 0) > 0 }
+    val last30Items = (0 until 30).sumOf { store.dailyTotal[store.todayKey(-it)] ?: 0 }
+
+    val chapterWordSets = remember(repo.loaded) {
+        val skipRe = Regex("^(particle|ending|copula|number|counter|name|suffix)")
+        repo.chapters.map { ch ->
+            val set = HashSet<String>()
+            fun harvestBlocks(blocks: List<DocBlock>) {
+                for (b in blocks) {
+                    val txts = buildList {
+                        if (b.jp.isNotEmpty()) add(b.jp)
+                        if (b.text.isNotEmpty()) add(b.text)
+                        b.items.forEach { add(it) }
+                    }
+                    for (t in txts) {
+                        for (tok in repo.segment(t)) {
+                            if (!tok.found || skipRe.containsMatchIn(tok.tag.lowercase())) continue
+                            val base = repo.wordsBySurface[tok.baseKey] ?: continue
+                            if (skipRe.containsMatchIn(base.tag.lowercase()) || base.tag.contains(" of ")) continue
+                            if (base.surface.length < 2 && base.surface.none { repo.isKanji(it) }) continue
+                            set.add(base.surface)
+                        }
+                    }
+                    if (b.blocks.isNotEmpty()) harvestBlocks(b.blocks)
+                }
+            }
+            ch.sections.forEach { harvestBlocks(it.blocks) }
+            (ch.pill.ifEmpty { "Part ${ch.number}" }) to set
+        }.filter { it.second.isNotEmpty() }
+    }
+    val chapterProgress = remember(chapterWordSets, _v) {
+        chapterWordSets.map { (pill, set) ->
+            Triple(pill, set.count { store.knownWords.containsKey(it) }, set.size)
+        }
+    }
 
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 112.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -306,15 +413,36 @@ fun ProgressScreen(repo: StudyRepository, store: ProgressStore, cloud: CloudClie
                     if (store.recCount > 0) Box(Modifier.weight(store.recCount.toFloat() / rpTot).fillMaxHeight().background(p.accent))
                     if (store.prodCount > 0) Box(Modifier.weight(store.prodCount.toFloat() / rpTot).fillMaxHeight().background(p.sakura))
                 }
-                Text("Quiz $quizPct% · Typing $typePct% · Hira $hiraMastered/46 · Lessons ${store.lessonsDone} · Best Match ${if (store.bestMatchSec > 0) "${store.bestMatchSec}s" else "–"}", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
+                Text("Quiz $quizPct% · Typing $typePct% · Hira $hiraMastered/46 · Lessons ${store.lessonsDone} · Match ${store.matchBoards} boards (best ${if (store.bestMatchSec > 0) "${store.bestMatchSec}s" else "–"}) · 30d: ${last30Active}d / $last30Items items", fontFamily = NotoSansJp, fontSize = 12.sp, lineHeight = 17.sp, color = p.textSecondary)
+            }
+        }
+        if (chapterProgress.isNotEmpty()) {
+            item {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(16.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("WORDS KNOWN PER CHAPTER", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.sakura)
+                    chapterProgress.forEach { (pill, knownCnt, total) ->
+                        val pct = knownCnt.toFloat() / total.toFloat()
+                        val col = when { pct < 0.3f -> p.hanko; pct < 0.7f -> p.gold; else -> p.jade }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(pill, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = p.textSecondary, modifier = Modifier.width(72.dp))
+                            Box(Modifier.weight(1f).height(7.dp).clip(RoundedCornerShape(999.dp)).background(p.bgSoft)) {
+                                if (knownCnt > 0) Box(Modifier.fillMaxWidth(pct).fillMaxHeight().background(col))
+                            }
+                            Text("$knownCnt/$total", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = col, modifier = Modifier.width(54.dp))
+                        }
+                    }
+                }
             }
         }
         item {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(16.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("DECK MASTERY", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.accent)
-                MasteryBar("Words (${repo.wordCards.size})", wordsDone, repo.wordCards.size.coerceAtLeast(1), p.jade)
-                MasteryBar("Kanji (${repo.kanjiCards.size})", kanjiDone, repo.kanjiCards.size.coerceAtLeast(1), p.sakura)
-                MasteryBar("Verbs (${repo.verbCards.size})", verbsDone, repo.verbCards.size.coerceAtLeast(1), p.gold)
+                Text("DECK MASTERY (GREEN = KNOWN · AMBER = STARTED)", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = p.accent)
+                MasteryBarDual("Words (${repo.wordCards.size})", wordsDone, wordsSeen, repo.wordCards.size.coerceAtLeast(1), p.jade, p.gold)
+                MasteryBarDual("Kanji (${repo.kanjiCards.size})", kanjiDone, kanjiSeen, repo.kanjiCards.size.coerceAtLeast(1), p.jade, p.gold)
+                MasteryBarDual("Verbs (${repo.verbCards.size})", verbsDone, verbsSeen, repo.verbCards.size.coerceAtLeast(1), p.jade, p.gold)
+                if (store.mineDeck.isNotEmpty()) {
+                    MasteryBarDual("Mine (${store.mineDeck.size})", mineDone, mineSeen, store.mineDeck.size.coerceAtLeast(1), p.jade, p.gold)
+                }
             }
         }
         item {
@@ -415,7 +543,7 @@ fun ProgressScreen(repo: StudyRepository, store: ProgressStore, cloud: CloudClie
                     val ok = store.importBackupJson(clip)
                     onToast(if (ok) "Backup imported!" else "Clipboard is not valid Studio JSON.")
                 }
-                SettingsRow("Reset All Progress", "Clear ▸") { store.resetAll(); onToast("Local progress cleared.") }
+                SettingsRow("Reset All Progress", "Clear ▸") { confirmReset = true }
             }
         }
         item {
@@ -424,6 +552,24 @@ fun ProgressScreen(repo: StudyRepository, store: ProgressStore, cloud: CloudClie
                 Text("BAJAP101: 9 parts, 44 sections, 5,638 words, 300 kanji, 463 KanjiVG chars, 1,303 MCQs, 9 mocks, 87 exercises, 11 papers (85 Qs), 31 ref tables. Stroke data: KanjiVG © Ulrich Apel & contributors (CC BY-SA 3.0). Fonts: Noto Sans/Serif JP (SIL OFL 1.1).", fontFamily = NotoSansJp, fontSize = 12.5.sp, lineHeight = 16.sp, color = p.textSecondary)
             }
         }
+    }
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            containerColor = p.bgElevated,
+            title = { Text("Reset all local progress?", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, color = p.textPrimary) },
+            text = { Text("This permanently clears Roadmap bars, flashcards, writing boxes, notes, streaks, and XP on this device. Export a backup JSON first if you want a copy.", fontFamily = NotoSansJp, color = p.textSecondary) },
+            confirmButton = {
+                TextButton(onClick = { confirmReset = false; store.resetAll(); onToast("Local progress cleared.") }) {
+                    Text("Reset", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, color = p.hanko)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmReset = false }) {
+                    Text("Cancel", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, color = p.accent)
+                }
+            },
+        )
     }
 }
 
@@ -437,16 +583,20 @@ private fun KpiTile(label: String, value: String, color: Color, modifier: Modifi
 }
 
 @Composable
-private fun MasteryBar(label: String, done: Int, total: Int, color: Color) {
+private fun MasteryBarDual(label: String, known: Int, seen: Int, total: Int, knownColor: Color, seenColor: Color) {
     val p = LocalStudioPalette.current
-    val pct = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    val kPct = (known.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    val sPct = ((seen - known).coerceAtLeast(0).toFloat() / total.toFloat()).coerceIn(0f, 1f - kPct)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth()) {
             Text(label, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textPrimary, modifier = Modifier.weight(1f))
-            Text("${(pct * 100).toInt()}%", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = color)
+            Text("$known / $total", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = knownColor)
         }
-        Box(Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(999.dp)).background(p.bgSoft)) {
-            Box(Modifier.fillMaxWidth(pct).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(color))
+        Row(Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(999.dp)).background(p.bgSoft)) {
+            if (kPct > 0f) Box(Modifier.weight(kPct).fillMaxHeight().background(knownColor))
+            if (sPct > 0f) Box(Modifier.weight(sPct).fillMaxHeight().background(seenColor.copy(alpha = 0.72f)))
+            val rem = (1f - kPct - sPct).coerceAtLeast(0.0001f)
+            Box(Modifier.weight(rem).fillMaxHeight())
         }
     }
 }
@@ -492,7 +642,7 @@ private fun TimedQuizFullScreen(
     onSpeak: (String) -> Unit,
     onOpenPopup: (String) -> Unit,
     onClose: () -> Unit,
-    onComplete: (Int, Int) -> Unit,
+    onComplete: (Map<Int, Int>) -> Unit,
 ) {
     val p = LocalStudioPalette.current
     val isTimed = minutes > 0
@@ -504,7 +654,7 @@ private fun TimedQuizFullScreen(
     LaunchedEffect(isTimed) {
         while (isTimed && secLeft > 0) { delay(1000); secLeft-- }
         if (isTimed && secLeft <= 0) {
-            onComplete(questions.indices.count { answers[it] == questions[it].correct }, questions.size)
+            onComplete(answers.toMap())
         }
     }
 
@@ -557,10 +707,79 @@ private fun TimedQuizFullScreen(
         TactileButton(
             text = if (idx + 1 >= questions.size) "Submit Quiz →" else "Next Question →",
             onClick = {
-                if (idx + 1 >= questions.size) onComplete(questions.indices.count { answers[it] == questions[it].correct }, questions.size)
+                if (idx + 1 >= questions.size) onComplete(answers.toMap())
                 else idx++
             },
             modifier = Modifier.fillMaxWidth(), containerColor = p.accent, contentColor = p.onAccent, height = 56.dp, fontSize = 15,
         )
+    }
+}
+
+@Composable
+private fun QuizSummaryFullScreen(
+    title: String,
+    questions: List<McqItem>,
+    answers: Map<Int, Int>,
+    onRetryMissed: () -> Unit,
+    onDone: () -> Unit,
+) {
+    val p = LocalStudioPalette.current
+    var showAll by remember { mutableStateOf(false) }
+    val correctCount = questions.indices.count { answers[it] == questions[it].correct }
+    val missedIndices = questions.indices.filter { answers[it] != questions[it].correct }
+    val pct = if (questions.isNotEmpty()) (correctCount * 100) / questions.size else 0
+    val shownIndices = if (showAll) questions.indices.toList() else missedIndices
+
+    Column(
+        modifier = Modifier.fillMaxSize().background(p.bgCanvas).statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(title, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            KpiTile("SCORE", "$correctCount / ${questions.size}", if (pct >= 70) p.jade else p.hanko, Modifier.weight(1f))
+            KpiTile("ACCURACY", "$pct%", if (pct >= 70) p.jade else p.gold, Modifier.weight(1f))
+            KpiTile("MISSED", "${missedIndices.size}", if (missedIndices.isEmpty()) p.jade else p.hanko, Modifier.weight(1f))
+        }
+        if (missedIndices.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPill("Missed (${missedIndices.size})", if (!showAll) p.onAccent else p.textSecondary, if (!showAll) p.hanko else p.bgCard) { showAll = false }
+                StatusPill("All (${questions.size})", if (showAll) p.onAccent else p.textSecondary, if (showAll) p.accent else p.bgCard) { showAll = true }
+            }
+        }
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (shownIndices.isEmpty()) {
+                item {
+                    Text("Perfect score — zero missed questions!", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = p.jade, modifier = Modifier.padding(vertical = 24.dp))
+                }
+            } else {
+                items(shownIndices) { qi ->
+                    val q = questions[qi]
+                    val picked = answers[qi]
+                    val ok = picked == q.correct
+                    Column(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.bgCard)
+                            .border(1.dp, (if (ok) p.jade else p.hanko).copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text("Q${qi + 1} · ${if (ok) "✓ Correct" else "✗ Missed"}", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = if (ok) p.jade else p.hanko)
+                        Text(q.stem, fontFamily = NotoSerifJp, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.textPrimary)
+                        if (!ok && picked != null) {
+                            Text("Your answer: ${q.options.getOrNull(picked).orEmpty()}", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.hanko)
+                        }
+                        Text("Correct: ${q.options.getOrNull(q.correct).orEmpty()}", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = p.jade)
+                        if (q.rationale.isNotEmpty()) {
+                            Text(q.rationale, fontFamily = NotoSansJp, fontSize = 12.sp, lineHeight = 16.sp, color = p.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (missedIndices.isNotEmpty()) {
+                TactileButton("Retry Missed (${missedIndices.size})", onRetryMissed, Modifier.weight(1f), p.hanko, Color.White, height = 52.dp, fontSize = 13)
+            }
+            TactileButton("Done", onDone, Modifier.weight(1f), p.accent, p.onAccent, height = 52.dp, fontSize = 14)
+        }
     }
 }

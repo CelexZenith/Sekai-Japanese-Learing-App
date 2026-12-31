@@ -13,9 +13,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -36,6 +36,7 @@ fun PracticeScreen(
     repo: StudyRepository,
     store: ProgressStore,
     onSpeak: (String) -> Unit,
+    onSpeakRate: (String, Float) -> Unit = { txt, _ -> onSpeak(txt) },
     onToast: (String) -> Unit,
 ) {
     val p = LocalStudioPalette.current
@@ -72,7 +73,7 @@ fun PracticeScreen(
             when (mode) {
                 "cloze" -> ParticleClozeSection(repo, store, onSpeak, tapSpeak, onToast)
                 "build" -> SentenceBuilderSection(repo, store, level, onSpeak, tapSpeak, onToast)
-                "listen" -> ListeningSection(repo, store, level, onSpeak, onToast)
+                "listen" -> ListeningSection(repo, store, level, onSpeak, onSpeakRate, onToast)
                 "match" -> MatchPairsSection(repo, store, tapSpeak, onToast)
                 else -> TypingImeSection(repo, store, onSpeak, onToast)
             }
@@ -113,6 +114,9 @@ private fun ParticleClozeSection(
                 if (q.after.isNotEmpty()) Text(q.after, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 23.sp, color = p.textPrimary)
             }
             if (q.translation.isNotEmpty()) Text("“${q.translation}”", fontFamily = NotoSansJp, fontSize = 14.5.sp, color = p.textSecondary, textAlign = TextAlign.Center)
+            if (chosen != null && q.ro.isNotEmpty()) {
+                Text(q.ro, fontFamily = NotoSerifJp, fontStyle = FontStyle.Italic, fontSize = 13.5.sp, color = p.jade, textAlign = TextAlign.Center)
+            }
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -170,7 +174,21 @@ private fun ParticleClozeSection(
             }
         }
 
-        TactileButton(if (idx + 1 >= questions.size) "New Round →" else "Next Question →", { if (idx + 1 >= questions.size) { roundKey++; onToast("Round complete!") } else idx++ }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 52.dp, enabled = chosen != null)
+        TactileButton(
+            text = if (idx + 1 >= questions.size) "New Round →" else "Next Question →",
+            onClick = {
+                if (idx + 1 >= questions.size) {
+                    store.syncWeakFromMistakes(repo)
+                    roundKey++
+                    onToast("Round complete!")
+                } else idx++
+            },
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = p.accent,
+            contentColor = p.onAccent,
+            height = 52.dp,
+            enabled = chosen != null,
+        )
     }
 }
 
@@ -186,11 +204,12 @@ private fun SentenceBuilderSection(
 ) {
     val p = LocalStudioPalette.current
     var round by remember(level) { mutableIntStateOf(0) }
-    val initial = remember(round, level, repo.loaded) { repo.buildSentenceQuestions(level, 8) }
+    val initial = remember(round, level, repo.loaded) { repo.buildSentenceQuestions(level, 8, store.missedClozeJps.keys) }
     var queue by remember(initial) { mutableStateOf(initial) }
     val retries = remember(initial) { mutableStateListOf<SentenceBuildQuestion>() }
     var idx by remember(initial) { mutableIntStateOf(0) }
-    var showRo by remember { mutableStateOf(true) }
+    // Defaults match jplay.js: Easy = romaji ON, Med/Hard = romaji OFF (toggleable mid-round!)
+    var showRo by remember(level) { mutableStateOf(level == 1) }
     val pickedIdx = remember(idx, queue) { mutableStateListOf<Int>() }
     var checked by remember(idx, queue) { mutableStateOf<Boolean?>(null) }
 
@@ -206,10 +225,10 @@ private fun SentenceBuilderSection(
                 borderColor = if (showRo) p.jade.copy(alpha = 0.5f) else p.borderSubtle,
             ) { showRo = !showRo }
         }
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(18.dp)).padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("BUILD IN JAPANESE", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.sakura)
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(18.dp)).clickable { onSpeak(q.fullJp) }.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("TRANSLATE INTO JAPANESE", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.sakura)
             Text(q.en, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 19.sp, color = p.textPrimary)
-            if (showRo && q.ro.isNotEmpty()) Text(q.ro, fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
+            if (showRo && q.ro.isNotEmpty() && checked != null) Text(q.ro, fontFamily = NotoSerifJp, fontStyle = FontStyle.Italic, fontSize = 13.sp, color = p.jade)
         }
         // Assembled answer strip
         FlowRow(
@@ -220,34 +239,36 @@ private fun SentenceBuilderSection(
             if (pickedIdx.isEmpty()) Text("Tap chunks below to assemble…", fontFamily = NotoSansJp, fontSize = 13.5.sp, color = p.textMuted)
             pickedIdx.forEach { bIdx ->
                 val ch = q.bankChunks[bIdx]
-                Box(Modifier.clip(RoundedCornerShape(10.dp)).background(p.accent.copy(alpha = 0.2f)).border(1.dp, p.accent, RoundedCornerShape(10.dp)).clickable(enabled = checked == null) { pickedIdx.remove(bIdx) }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                val ro = q.chunkRomaji[ch].orEmpty()
+                Column(
+                    Modifier.clip(RoundedCornerShape(10.dp)).background(p.accent.copy(alpha = 0.2f)).border(1.dp, p.accent, RoundedCornerShape(10.dp)).clickable(enabled = checked == null) { pickedIdx.remove(bIdx) }.padding(horizontal = 12.dp, vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Text(ch, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.textPrimary)
+                    if (showRo && ro.isNotEmpty()) Text(ro, fontFamily = NotoSansJp, fontSize = 10.sp, color = p.textSecondary)
                 }
             }
         }
-        // Chunk bank (with decoys!)
+        // Chunk bank (with per-chunk romaji helper + decoys!)
         FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             q.bankChunks.forEachIndexed { bIdx, chunk ->
                 val used = pickedIdx.contains(bIdx)
-                Box(
+                val ro = q.chunkRomaji[chunk].orEmpty()
+                Column(
                     modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(if (used) p.bgSoft else p.bgElevated).border(1.dp, if (used) p.borderSubtle else p.borderStrong, RoundedCornerShape(12.dp))
-                        .clickable(enabled = !used && checked == null) { pickedIdx.add(bIdx); tapSpeak(chunk) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .clickable(enabled = !used && checked == null) { pickedIdx.add(bIdx); if (level < 3) tapSpeak(chunk) }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(chunk, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = if (used) p.textMuted else p.textPrimary)
+                    if (showRo && ro.isNotEmpty()) Text(ro, fontFamily = NotoSansJp, fontSize = 10.5.sp, color = if (used) p.textMuted.copy(alpha = 0.5f) else p.jade)
                 }
             }
         }
         if (checked == false) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Answer:", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.jade)
-                q.targetChunks.forEach { ch ->
-                    Text(ch, fontFamily = NotoSansJp, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.jade)
-                }
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.hanko.copy(alpha = 0.12f)).border(1.dp, p.hanko.copy(alpha = 0.45f), RoundedCornerShape(12.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("Answer: ${q.targetChunks.joinToString("")}", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = p.jade)
+                if (q.ro.isNotEmpty()) Text(q.ro, fontFamily = NotoSerifJp, fontStyle = FontStyle.Italic, fontSize = 13.sp, color = p.textSecondary)
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -260,8 +281,8 @@ private fun SentenceBuilderSection(
                     checked = ok
                     if (!ok) retries.add(q)
                     store.recordModeActivity("drills", if (ok) 14 else 2, 1, isProduction = true)
-                    tapSpeak(q.fullJp)
-                }, Modifier.weight(1f), p.accent, p.onAccent, height = 50.dp, enabled = pickedIdx.isNotEmpty())
+                    onSpeak(q.fullJp)
+                }, Modifier.weight(1f), p.accent, p.onAccent, height = 50.dp, enabled = pickedIdx.size >= 2)
             } else {
                 TactileButton("Next →", {
                     if (idx + 1 < queue.size) idx++
@@ -279,66 +300,117 @@ private fun ListeningSection(
     store: ProgressStore,
     level: Int,
     onSpeak: (String) -> Unit,
+    onSpeakRate: (String, Float) -> Unit,
     onToast: (String) -> Unit,
 ) {
     val p = LocalStudioPalette.current
-    var round by remember { mutableIntStateOf(0) }
-    val words = remember(round, repo.loaded) { repo.wordCards.shuffled().take(10) }
-    var idx by remember(round) { mutableIntStateOf(0) }
-    var picked by remember(round, idx) { mutableStateOf<String?>(null) }
-    var dictation by remember(round, idx) { mutableStateOf("") }
-    var dictDone by remember(round, idx) { mutableStateOf<Boolean?>(null) }
+    var round by remember(level) { mutableIntStateOf(0) }
+    val questions = remember(round, level, repo.loaded) { repo.buildListeningQuestions(level, store.weakWords.keys) }
+    var idx by remember(questions) { mutableIntStateOf(0) }
+    var showRo by remember(level) { mutableStateOf(level == 1) }
+    var slowMode by remember(level) { mutableStateOf(level == 1) }
+    var picked by remember(questions, idx) { mutableStateOf<String?>(null) }
+    var dictation by remember(questions, idx) { mutableStateOf("") }
+    var dictDone by remember(questions, idx) { mutableStateOf<Boolean?>(null) }
 
-    val item = words.getOrNull(idx) ?: return
-    val isDictation = (idx % 3 == 1) // spec: mixes word MCQ, dictation, sentence!
-    val options = remember(item, idx) {
-        (listOf(item.gloss) + repo.wordCards.filter { it.id != item.id }.shuffled().map { it.gloss }.distinct().take(3)).shuffled()
-    }
-    LaunchedEffect(item, idx) { onSpeak(item.front) }
+    val q = questions.getOrNull(idx) ?: return
+    val speakText = if (q.kind == "spick") q.answer else q.reading
+    val playAudio: () -> Unit = { if (slowMode) onSpeakRate(speakText, 0.6f) else onSpeak(speakText) }
+    LaunchedEffect(questions, idx) { playAudio() }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(22.dp)).clickable { onSpeak(item.front) }.padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatusPill(if (isDictation) "DICTATION ${idx + 1}/10" else "LISTEN MCQ ${idx + 1}/10", textColor = p.sakura, bgColor = p.bgCard)
-                StatusPill("Slow 0.6×", textColor = p.accent, bgColor = p.bgCard) { onSpeak(item.front) }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (q.kind != "wtype") {
+                StatusPill(
+                    label = if (showRo) "Romaji ON" else "Romaji OFF",
+                    textColor = if (showRo) p.jade else p.textMuted,
+                    borderColor = if (showRo) p.jade.copy(alpha = 0.5f) else p.borderSubtle,
+                ) { showRo = !showRo }
             }
-            Text(if (picked == null && dictDone == null) "音" else item.front, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 54.sp, color = if (picked != null || dictDone == true) p.jade else p.accent)
-            Text(if (picked == null && dictDone == null) "Tap card to replay audio" else "${item.reading} · ${item.gloss}", fontFamily = NotoSansJp, fontSize = 14.5.sp, color = p.textSecondary)
+            StatusPill(
+                label = if (slowMode) "Slow 0.6× ON" else "Slow 0.6×",
+                textColor = if (slowMode) p.gold else p.accent,
+                borderColor = (if (slowMode) p.gold else p.accent).copy(alpha = 0.5f),
+            ) { slowMode = !slowMode; if (slowMode) onSpeakRate(speakText, 0.6f) }
         }
 
-        if (isDictation) {
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.bgElevated).border(1.dp, p.borderSubtle, RoundedCornerShape(22.dp)).clickable { playAudio() }.padding(22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val tag = when (q.kind) { "wtype" -> "DICTATION"; "spick" -> "SENTENCE LISTEN"; else -> "WORD LISTEN" }
+            StatusPill("$tag ${idx + 1}/${questions.size}", textColor = p.sakura, bgColor = p.bgCard)
+            val answered = picked != null || dictDone != null
+            Text(
+                text = if (!answered) "音" else q.answer,
+                fontFamily = NotoSerifJp,
+                fontWeight = FontWeight.Bold,
+                fontSize = if (!answered) 54.sp else if (q.kind == "spick") 22.sp else 40.sp,
+                color = if (answered) p.jade else p.accent,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = when {
+                    !answered -> "Tap card to replay audio"
+                    q.kind == "spick" -> q.gloss
+                    q.answer != q.reading -> "${q.reading} · ${q.gloss}"
+                    else -> q.gloss
+                },
+                fontFamily = NotoSansJp,
+                fontSize = 14.sp,
+                color = p.textSecondary,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        if (q.kind == "wtype") {
+            val liveKana = JapaneseIme.convertRomajiToHiragana(dictation, repo.romajiToHira, repo.imePunct, flushTrailingN = true)
             OutlinedTextField(
                 value = dictation,
-                onValueChange = { dictation = JapaneseIme.convertNoteTrailing(it, repo.romajiToHira, repo.imePunct) },
-                placeholder = { Text("Type what you heard (romaji → kana)…", fontSize = 13.5.sp, color = p.textMuted) },
+                onValueChange = { dictation = it },
+                placeholder = { Text("Type romaji (e.g. gakkou)…", fontSize = 13.5.sp, color = p.textMuted) },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (dictation.isNotBlank()) {
+                Text("Kana: $liveKana", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = p.sakura)
+            }
             if (dictDone == null) {
                 TactileButton("Check Dictation", {
-                    val clean = dictation.trim()
-                    val ok = clean == item.reading || clean == item.front
+                    val clean = liveKana.trim()
+                    val ok = clean == q.reading || dictation.trim() == q.reading || dictation.trim() == q.answer
                     dictDone = ok
-                    store.recordTyping(ok, item.front)
+                    store.recordTyping(ok, q.answer, mode = "listen")
                 }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 50.dp, enabled = dictation.isNotBlank())
             } else {
-                Text(if (dictDone == true) "Spot on!" else "Expected: ${item.reading} (${item.front})", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = if (dictDone == true) p.jade else p.hanko)
-                TactileButton("Next →", { if (idx + 1 >= words.size) { round++; onToast("Listening done!") } else idx++ }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 50.dp)
+                Text(if (dictDone == true) "Spot on!" else "Expected: ${q.reading} (${q.answer})", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = if (dictDone == true) p.jade else p.hanko)
+                TactileButton("Next →", { if (idx + 1 >= questions.size) { round++; onToast("Listening round done!") } else idx++ }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 50.dp)
             }
         } else {
-            options.forEach { opt ->
-                val isRight = opt == item.gloss
-                Box(
-                    Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(14.dp))
+            val isSent = q.kind == "spick"
+            q.options.forEach { opt ->
+                val isRight = opt == q.answer
+                val ro = q.optRomaji[opt].orEmpty()
+                Column(
+                    Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp).clip(RoundedCornerShape(14.dp))
                         .background(when { picked == null -> p.bgElevated; isRight -> p.jade.copy(alpha = 0.22f); picked == opt -> p.hanko.copy(alpha = 0.2f); else -> p.bgCard })
-                        .border(1.dp, if (picked != null && isRight) p.jade else p.borderSubtle, RoundedCornerShape(14.dp))
-                        .clickable(enabled = picked == null) { picked = opt; store.recordModeActivity("drills", if (opt == item.gloss) 10 else 2, 1, false) }
-                        .padding(horizontal = 16.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) { Text(opt, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = p.textPrimary) }
+                        .border(if (picked != null && isRight) 2.dp else 1.dp, if (picked != null && isRight) p.jade else if (picked == opt) p.hanko else p.borderSubtle, RoundedCornerShape(14.dp))
+                        .clickable(enabled = picked == null) {
+                            picked = opt
+                            val ok = opt == q.answer
+                            if (!ok && q.kind == "wpick" && store.autoFlagWeak) store.flagWeak(q.answer)
+                            store.recordModeActivity("drills", if (ok) 10 else 2, 1, isProduction = false)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(opt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = if (isSent) 15.sp else 18.sp, color = if (picked != null && isRight) p.jade else p.textPrimary)
+                    if (showRo && ro.isNotEmpty()) Text(ro, fontFamily = NotoSansJp, fontStyle = FontStyle.Italic, fontSize = 11.5.sp, color = p.jade)
+                }
             }
-            if (picked != null) TactileButton("Next →", { if (idx + 1 >= words.size) { round++; onToast("Listening done!") } else idx++ }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 50.dp)
+            if (picked != null) TactileButton("Next →", { if (idx + 1 >= questions.size) { round++; onToast("Listening round done!") } else idx++ }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 50.dp)
         }
     }
 }
@@ -357,10 +429,11 @@ private fun MatchPairsSection(
         when (kind) {
             "kanji" -> repo.orderedKanji.shuffled().take(6).map { Triple(it.ch, it.ch, it.meaning.split(";", ",").first().trim()) }
             "kana" -> {
-                val h = repo.hiraMain.flatten().filterNotNull()
-                val k = repo.kataMain.flatten().filterNotNull()
-                val idxs = (0 until minOf(h.size, k.size)).shuffled().take(6)
-                idxs.map { i -> Triple(h[i], h[i], k[i]) }
+                val hiraPool = repo.matchKanaPool.ifEmpty { repo.flatKana("hira", includeDakuten = true) }
+                hiraPool.shuffled().take(6).map { h ->
+                    val k = h.map { c -> if (c.code in 0x3041..0x3096) (c.code + 0x60).toChar() else c }.joinToString("")
+                    Triple(h, h, k)
+                }
             }
             else -> repo.wordCards.shuffled().take(6).map { Triple(it.id, it.front, it.gloss.split(";", ",").first().trim()) }
         }
@@ -464,12 +537,12 @@ private fun TypingImeSection(
             Text("Kana preview:  $liveKana", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = p.sakura)
         }
         if (typeMode == "kanji" && (liveKana == q.expectedReading || input.trim() == q.expectedReading) && verdict == null) {
-            Text("PICK WRITTEN KANJI CANDIDATE:", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.accent)
+            Text("PICK WRITTEN FORM CANDIDATE:", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = p.accent)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 q.candidates.forEach { cand ->
                     Box(Modifier.clip(RoundedCornerShape(12.dp)).background(p.bgElevated).border(1.dp, p.accent, RoundedCornerShape(12.dp)).clickable {
                         val ok = cand == q.expectedSurface
-                        verdict = ok; store.recordTyping(ok, q.expectedSurface); onSpeak(q.expectedSurface)
+                        verdict = ok; store.recordTyping(ok, q.expectedSurface, mode = "kanji"); onSpeak(q.expectedSurface)
                     }.padding(horizontal = 16.dp, vertical = 12.dp)) {
                         Text(cand, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = p.textPrimary)
                     }
@@ -482,8 +555,34 @@ private fun TypingImeSection(
         } else if (typeMode != "kanji") {
             TactileButton("Check →", {
                 val ok = liveKana.trim() == q.expectedReading || input.trim() == q.expectedReading || input.trim() == q.expectedSurface
-                verdict = ok; store.recordTyping(ok, q.expectedSurface); onSpeak(q.expectedSurface)
+                verdict = ok; store.recordTyping(ok, q.expectedSurface, mode = typeMode); onSpeak(q.expectedSurface)
             }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 50.dp, enabled = input.isNotBlank())
+        } else if (input.isNotBlank() && liveKana != q.expectedReading) {
+            TactileButton("Check Reading →", {
+                verdict = false
+                store.recordTyping(false, q.expectedSurface, mode = "kanji")
+                onSpeak(q.expectedSurface)
+            }, Modifier.fillMaxWidth(), p.bgCard, p.textSecondary, p.borderSubtle, height = 46.dp)
+        }
+
+        // Per-mode accuracy bars matching jtype.js!
+        val modes = listOf("reading" to "Reading", "kana" to "Kana", "kanji" to "Kanji IME")
+        if (modes.any { store.typeModeAccuracy(it.first) >= 0 }) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.bgCard).border(1.dp, p.borderSubtle, RoundedCornerShape(14.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("ACCURACY BY MODE", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = p.textMuted)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    modes.forEach { (id, lbl) ->
+                        val a = store.typeModeAccuracy(id)
+                        val col = when { a < 0 -> p.textMuted; a < 60 -> p.hanko; a < 85 -> p.gold; else -> p.jade }
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("$lbl ${if (a < 0) "–" else "$a%"}", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = col)
+                            Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)).background(p.bgSoft)) {
+                                if (a >= 0) Box(Modifier.fillMaxWidth(a / 100f).fillMaxHeight().background(col))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

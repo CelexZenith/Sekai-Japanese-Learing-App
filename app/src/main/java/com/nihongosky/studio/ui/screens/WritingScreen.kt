@@ -74,11 +74,16 @@ fun WritingScreen(
     var showPicker by remember { mutableStateOf(false) }
     var showHintStroke by remember { mutableStateOf(false) }
 
-    // Drill & Audio Slot Quiz queues
+    // Drill & Audio Slot Quiz queues + summary results
     var drillMode by remember { mutableStateOf("") } // "" | "blank" | "audio"
     var drillQueue by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var drillIdx by remember { mutableIntStateOf(0) }
     var drillSubIdx by remember { mutableIntStateOf(0) }
+    var drillItemMisses by remember { mutableIntStateOf(0) }
+    var drillItemShown by remember { mutableStateOf(false) }
+    val drillResults = remember { mutableStateListOf<Triple<String, Int, Boolean>>() } // (word/char, misses, shown)
+    var showDrillSummary by remember { mutableStateOf(false) }
+    var lastDrillMode by remember { mutableStateOf("") }
 
     val glyph = repo.strokesMap[currentChar] ?: repo.strokesMap["本"]
     val totalStrokes = glyph?.strokes?.size ?: 0
@@ -118,7 +123,6 @@ fun WritingScreen(
     LaunchedEffect(currentChar, mode, playTrigger, store.writeSpeed) {
         if ((mode == "watch" || playTrigger > 0) && glyph != null) {
             doneCount = 0
-            val dur = (480f / store.writeSpeed.coerceAtLeast(0.5f)).toInt().coerceIn(180, 1200)
             for (i in glyph.strokes.indices) {
                 animStrokeIdx = i
                 val sLen = StrokeGrader.strokeLength(glyph.strokes[i])
@@ -138,6 +142,36 @@ fun WritingScreen(
     val smallDesc = repo.smallKanaDesc[currentChar]
     val exampleWords = remember(currentChar, repo.loaded) { repo.exampleWordsForChar(currentChar) }
 
+    fun advanceDrillItem(shown: Boolean) {
+        if (drillMode.isEmpty() || drillQueue.isEmpty()) return
+        val w = drillQueue[drillIdx].first
+        if (drillSubIdx + 1 < w.length) {
+            drillSubIdx++
+            currentChar = w[drillSubIdx].toString()
+            doneCount = 0
+            rowMisses = 0
+            mistakes = 0
+            showHintStroke = false
+        } else {
+            drillResults.add(Triple(w, drillItemMisses, drillItemShown || shown))
+            drillItemMisses = 0
+            drillItemShown = false
+            if (drillIdx + 1 < drillQueue.size) {
+                drillIdx++; drillSubIdx = 0
+                currentChar = drillQueue[drillIdx].first[0].toString()
+                doneCount = 0
+                rowMisses = 0
+                mistakes = 0
+                showHintStroke = false
+                if (drillMode == "audio") onSpeak(drillQueue[drillIdx].first)
+            } else {
+                lastDrillMode = drillMode
+                drillMode = ""
+                showDrillSummary = true
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -146,6 +180,57 @@ fun WritingScreen(
             .padding(top = 4.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (showDrillSummary && drillResults.isNotEmpty()) {
+            val cleanCount = drillResults.count { !it.third && it.second <= 1 }
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.bgElevated).border(1.dp, p.jade.copy(alpha = 0.5f), RoundedCornerShape(20.dp)).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(if (lastDrillMode == "audio") "Audio Slot Quiz Complete!" else "10-Char Drill Complete!", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary)
+                Text("$cleanCount / ${drillResults.size} clean", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = if (cleanCount * 5 >= drillResults.size * 4) p.jade else p.gold)
+                Text("0–1 mistakes counts as clean · recall boxes updated.", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary)
+                drillResults.chunked(3).forEach { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { (itemTxt, misses, wasShown) ->
+                            val col = when { wasShown -> p.hanko; misses <= 1 -> p.jade; else -> p.warn }
+                            Column(
+                                Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(p.bgCard).border(1.dp, col.copy(alpha = 0.6f), RoundedCornerShape(12.dp)).clickable { onSpeak(itemTxt); currentChar = itemTxt.first().toString(); showDrillSummary = false }.padding(vertical = 10.dp, horizontal = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(itemTxt, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = if (itemTxt.length == 1) 24.sp else 16.sp, color = p.textPrimary)
+                                Text(if (wasShown) "shown" else "$misses miss", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = col)
+                            }
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TactileButton("Done", { showDrillSummary = false }, Modifier.weight(1f), p.bgCard, p.textPrimary, p.borderSubtle, height = 46.dp)
+                    TactileButton("Another Round", {
+                        showDrillSummary = false
+                        drillResults.clear()
+                        drillItemMisses = 0
+                        drillItemShown = false
+                        if (lastDrillMode == "audio") {
+                            val picked = repo.buildAudioSlotWords(8)
+                            if (picked.isNotEmpty()) {
+                                drillMode = "audio"; drillQueue = picked; drillIdx = 0; drillSubIdx = 0
+                                currentChar = picked[0].first[0].toString(); mode = "blank"; doneCount = 0
+                                onSpeak(picked[0].first)
+                            }
+                        } else {
+                            val picked = chars.shuffled().take(10).map { ch -> ch to (repo.kanjiMap[ch]?.meaning ?: repo.toRomaji(ch)) }
+                            if (picked.isNotEmpty()) {
+                                drillMode = "blank"; drillQueue = picked; drillIdx = 0; drillSubIdx = 0
+                                currentChar = picked[0].first; mode = "blank"; doneCount = 0
+                            }
+                        }
+                    }, Modifier.weight(1f), p.accent, p.onAccent, height = 46.dp)
+                }
+            }
+            return@Column
+        }
         SegmentedPills(
             options = listOf("watch" to "Watch", "trace" to "Trace", "hint" to "Hint", "blank" to "Blank"),
             selectedId = mode,
@@ -180,7 +265,7 @@ fun WritingScreen(
                     )
                     Text("“$gloss” — tap to replay audio", fontFamily = NotoSansJp, fontSize = 13.5.sp, color = p.textPrimary)
                 }
-                StatusPill("Exit", onClick = { drillMode = "" })
+                StatusPill("Exit", onClick = { drillMode = ""; drillResults.clear() })
             }
         }
 
@@ -211,11 +296,11 @@ fun WritingScreen(
                 )
             }
             val boxLabel = when {
-                (recall?.cleans ?: 0) >= 3 -> "Mastered"
-                (recall?.box ?: 0) > 0 -> "Box ${recall?.box}"
+                (recall?.box ?: 0) >= 3 || (recall?.cleans ?: 0) >= 3 -> "Mastered"
+                (recall?.box ?: 0) > 0 -> "Recall ${recall?.box}/3"
                 else -> "New"
             }
-            StatusPill(boxLabel, textColor = if ((recall?.cleans ?: 0) >= 3) p.gold else p.jade)
+            StatusPill(boxLabel, textColor = if ((recall?.box ?: 0) >= 3 || (recall?.cleans ?: 0) >= 3) p.gold else p.jade)
             StatusPill("Pick ▾", textColor = p.accent, onClick = { showPicker = true })
         }
 
@@ -260,22 +345,13 @@ fun WritingScreen(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 doneCount++; rowMisses = 0; showHintStroke = false
                                 if (doneCount >= totalStrokes) {
-                                    store.recordWriteSession(currentChar, mistakes)
-                                    onToast("$currentChar complete ($mistakes misses) · +${if (mistakes <= 1) 12 else 5} XP")
-                                    statusMsg = "Clean! Box updated."
+                                    val fromMem = (mode == "blank" || drillMode.isNotEmpty())
+                                    val recallMsg = store.recordWriteSession(currentChar, mistakes, fromMemory = fromMem)
+                                    onToast("$currentChar · +${if (mistakes <= 1) 12 else 5} XP")
+                                    statusMsg = recallMsg
                                     if (drillMode.isNotEmpty() && drillQueue.isNotEmpty()) {
-                                        val w = drillQueue[drillIdx].first
-                                        if (drillSubIdx + 1 < w.length) {
-                                            drillSubIdx++
-                                            currentChar = w[drillSubIdx].toString()
-                                        } else if (drillIdx + 1 < drillQueue.size) {
-                                            drillIdx++; drillSubIdx = 0
-                                            currentChar = drillQueue[drillIdx].first[0].toString()
-                                            onSpeak(drillQueue[drillIdx].first)
-                                        } else {
-                                            drillMode = ""
-                                            onToast("Drill complete!")
-                                        }
+                                        drillItemMisses += mistakes
+                                        advanceDrillItem(shown = false)
                                     }
                                 } else {
                                     statusMsg = StrokeGrader.verdictMessage(verdict, doneCount + 1, totalStrokes)
@@ -404,6 +480,16 @@ fun WritingScreen(
             StatusPill("Speed ${String.format("%.2g", store.writeSpeed)}×", textColor = p.accent, onClick = { store.cycleWriteSpeed() })
             StatusPill(if (store.showStrokeNumbers) "Nums ON" else "Nums OFF", textColor = if (store.showStrokeNumbers) p.jade else p.textMuted, onClick = { store.toggleStrokeNums() })
             StatusPill("Clear", textColor = p.textSecondary, onClick = { doneCount = 0; rowMisses = 0 })
+            if (drillMode.isNotEmpty()) {
+                StatusPill("Show me", textColor = p.hanko, borderColor = p.hanko.copy(alpha = 0.55f)) {
+                    drillItemShown = true
+                    doneCount = totalStrokes
+                    store.recordWriteSession(currentChar, 9, fromMemory = true)
+                    onSpeak(currentChar)
+                    statusMsg = "It was $currentChar — marked for review."
+                    scope.launch { delay(900); advanceDrillItem(shown = true) }
+                }
+            }
         }
 
         // Thumb-Zone Playback Dock (52dp!)
@@ -422,6 +508,7 @@ fun WritingScreen(
                 onClick = {
                     val picked = chars.shuffled().take(10).map { ch -> ch to (repo.kanjiMap[ch]?.meaning ?: repo.toRomaji(ch)) }
                     if (picked.isNotEmpty()) {
+                        drillResults.clear(); drillItemMisses = 0; drillItemShown = false; showDrillSummary = false
                         drillMode = "blank"; drillQueue = picked; drillIdx = 0; drillSubIdx = 0
                         currentChar = picked[0].first; mode = "blank"; doneCount = 0
                     }
@@ -433,6 +520,7 @@ fun WritingScreen(
                 onClick = {
                     val picked = repo.buildAudioSlotWords(8)
                     if (picked.isNotEmpty()) {
+                        drillResults.clear(); drillItemMisses = 0; drillItemShown = false; showDrillSummary = false
                         drillMode = "audio"; drillQueue = picked; drillIdx = 0; drillSubIdx = 0
                         currentChar = picked[0].first[0].toString(); mode = "blank"; doneCount = 0
                         onSpeak(picked[0].first)
@@ -498,17 +586,19 @@ private fun CharacterPickerSheet(
             LazyVerticalGrid(columns = GridCells.Fixed(5), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
                 items(list) { ch ->
                     val isSel = ch == selected
-                    val cleans = store.writeBoxMap[ch]?.cleans ?: 0
+                    val wb = store.writeBoxMap[ch]
+                    val box = wb?.box ?: 0
+                    val isMastered = box >= 3 || (wb?.cleans ?: 0) >= 3
                     Box(
                         modifier = Modifier
                             .aspectRatio(1f).clip(RoundedCornerShape(12.dp))
-                            .background(when { isSel -> p.sakura.copy(alpha = 0.24f); cleans >= 3 -> p.gold.copy(alpha = 0.16f); cleans > 0 -> p.jade.copy(alpha = 0.12f); else -> p.bgCard })
-                            .border(if (isSel) 1.5.dp else 1.dp, if (isSel) p.sakura else if (cleans >= 3) p.gold else p.borderSubtle, RoundedCornerShape(12.dp))
+                            .background(when { isSel -> p.sakura.copy(alpha = 0.24f); isMastered -> p.jade.copy(alpha = 0.24f); box == 2 -> p.accent.copy(alpha = 0.20f); box == 1 -> p.gold.copy(alpha = 0.16f); else -> p.bgCard })
+                            .border(if (isSel) 1.5.dp else 1.dp, if (isSel) p.sakura else if (isMastered) p.jade else if (box == 2) p.accent.copy(alpha = 0.5f) else if (box == 1) p.gold.copy(alpha = 0.5f) else p.borderSubtle, RoundedCornerShape(12.dp))
                             .clickable { onPick(ch) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(ch, fontFamily = NotoSerifJp, fontWeight = FontWeight.SemiBold, fontSize = 23.sp, color = if (isSel) p.sakura else p.textPrimary)
-                        if (cleans >= 3) Box(Modifier.align(Alignment.TopEnd).padding(5.dp).size(6.dp).clip(CircleShape).background(p.gold))
+                        if (isMastered) Box(Modifier.align(Alignment.TopEnd).padding(5.dp).size(6.dp).clip(CircleShape).background(p.jade))
                     }
                 }
             }

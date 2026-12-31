@@ -86,13 +86,41 @@ private fun ReaderView(
     onOpenPopup: (String) -> Unit,
 ) {
     val p = LocalStudioPalette.current
-    var chIdx by remember { mutableIntStateOf(2.coerceAtMost((repo.chapters.size - 1).coerceAtLeast(0))) }
-    var secIdx by remember { mutableIntStateOf(0) }
+    val initialCh = remember(repo.chapters.size) {
+        val maxCh = (repo.chapters.size - 1).coerceAtLeast(0)
+        if (store.lastChapterIdx in 0..maxCh) store.lastChapterIdx else 2.coerceAtMost(maxCh)
+    }
+    var chIdx by remember(initialCh) { mutableIntStateOf(initialCh) }
+    var secIdx by remember(initialCh) {
+        mutableIntStateOf(
+            if (store.lastChapterIdx == initialCh) {
+                store.lastSectionIdx.coerceIn(0, (repo.chapters.getOrNull(initialCh)?.sections?.lastIndex ?: 0).coerceAtLeast(0))
+            } else 0
+        )
+    }
+    var sectionQuery by remember { mutableStateOf("") }
     val chapter = repo.chapters.getOrNull(chIdx) ?: return
     val section = chapter.sections.getOrNull(secIdx) ?: chapter.sections.firstOrNull() ?: return
 
-    LaunchedEffect(chapter.id, section.id) {
+    LaunchedEffect(chIdx, secIdx) {
+        store.saveLastRead(chIdx, secIdx)
         cloud.track("chapter_open", mapOf("chapterId" to chapter.id, "sectionId" to section.id))
+    }
+
+    val searchHits = remember(sectionQuery, repo.loaded) {
+        val q = sectionQuery.trim().lowercase()
+        if (q.length < 2) emptyList()
+        else buildList {
+            repo.chapters.forEachIndexed { ci, ch ->
+                ch.sections.forEachIndexed { si, s ->
+                    val titleHit = s.title.lowercase().contains(q) || ch.title.lowercase().contains(q)
+                    val bodyHit = !titleHit && s.blocks.any { b ->
+                        b.text.lowercase().contains(q) || b.jp.lowercase().contains(q) || b.en.lowercase().contains(q) || b.ro.lowercase().contains(q)
+                    }
+                    if (titleHit || bodyHit) add(Triple(ci, si, "${ch.pill.ifEmpty { "Ch ${ch.number}" }} · ${s.title}"))
+                }
+            }
+        }.take(12)
     }
 
     LazyColumn(
@@ -100,6 +128,30 @@ private fun ReaderView(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            OutlinedTextField(
+                value = sectionQuery,
+                onValueChange = { sectionQuery = it },
+                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = p.textMuted) },
+                placeholder = { Text("Search chapters & sections…", fontSize = 13.5.sp, color = p.textMuted) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (searchHits.isNotEmpty()) {
+            items(searchHits) { (ci, si, lbl) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.bgElevated).border(1.dp, p.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .clickable { chIdx = ci; secIdx = si; sectionQuery = "" }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(lbl, fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textPrimary, modifier = Modifier.weight(1f))
+                    Text("Jump →", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = p.accent)
+                }
+            }
+        }
         item {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 repo.chapters.forEachIndexed { i, ch ->
@@ -134,7 +186,7 @@ private fun ReaderView(
                 Text("Tap any Japanese word anywhere below for instant meaning, audio & kanji breakdown.", fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textMuted)
             }
         }
-        items(section.blocks.take(65)) { block ->
+        items(section.blocks) { block ->
             RenderDocBlock(block, repo, store, selectedWord, onSpeak, onOpenPopup)
         }
     }
@@ -351,7 +403,7 @@ fun RenderDocBlock(
             }
         }
         "list" -> Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            b.items.take(16).forEach {
+            b.items.forEach {
                 InteractiveJapaneseText(
                     text = "• $it", repo = repo, selectedWord = selectedWord, onWordTap = handleTap,
                     fontSize = 13.5.sp, lineHeight = 19.sp, fontFamily = NotoSansJp, fontWeight = FontWeight.Normal, color = p.textSecondary,
@@ -395,7 +447,7 @@ fun RenderDocBlock(
                     }
                     HorizontalDivider(color = p.borderSubtle, thickness = 1.dp)
                 }
-                b.rows.take(30).forEachIndexed { rIdx, r ->
+                b.rows.forEachIndexed { rIdx, r ->
                     if (rIdx > 0) HorizontalDivider(color = p.borderSubtle, thickness = 0.9.dp)
                     Row(modifier = Modifier.height(IntrinsicSize.Min), verticalAlignment = Alignment.CenterVertically) {
                         for (ci in 0 until colCount) {

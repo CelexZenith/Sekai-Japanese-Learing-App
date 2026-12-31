@@ -52,6 +52,12 @@ class ProgressStore(context: Context) {
         private set
     var soundOnTap by mutableStateOf(prefs.getBoolean("sound_on_tap", true))
         private set
+    var lastChapterIdx by mutableIntStateOf(prefs.getInt("last_chapter_idx", -1))
+        private set
+    var lastSectionIdx by mutableIntStateOf(prefs.getInt("last_section_idx", 0))
+        private set
+    var preferLocalMode by mutableStateOf(prefs.getBoolean("prefer_local_mode", false))
+        private set
 
     // Core KPIs
     var xp by mutableIntStateOf(prefs.getInt("xp", 0))
@@ -77,6 +83,8 @@ class ProgressStore(context: Context) {
     var prodCount by mutableIntStateOf(prefs.getInt("prod_count", 0))
         private set
     var bestMatchSec by mutableIntStateOf(prefs.getInt("best_match_sec", 0))
+        private set
+    var matchBoards by mutableIntStateOf(prefs.getInt("match_boards", 0))
         private set
     var version by mutableIntStateOf(0)
         private set
@@ -115,6 +123,9 @@ class ProgressStore(context: Context) {
     val charStatsTot = mutableStateMapOf<String, Float>() // lifetime first-attempt tot (faded > 40)
     val particleOk = mutableStateMapOf<String, Int>()
     val particleTotal = mutableStateMapOf<String, Int>()
+    val typeModeOk = mutableStateMapOf<String, Int>()
+    val typeModeTotal = mutableStateMapOf<String, Int>()
+    val weakSeen = mutableStateMapOf<String, Boolean>()
     val missedClozeJps = mutableStateMapOf<String, Boolean>()
     val doneItems = mutableStateMapOf<String, Boolean>() // exercise & paper IDs
     val bookmarkedItems = mutableStateMapOf<String, Boolean>()
@@ -161,6 +172,15 @@ class ProgressStore(context: Context) {
     fun toggleSoundOnTap() {
         soundOnTap = !soundOnTap
         prefs.edit().putBoolean("sound_on_tap", soundOnTap).apply()
+    }
+    fun saveLastRead(chIdx: Int, secIdx: Int) {
+        lastChapterIdx = chIdx
+        lastSectionIdx = secIdx
+        prefs.edit().putInt("last_chapter_idx", chIdx).putInt("last_section_idx", secIdx).apply()
+    }
+    fun savePreferLocalMode(enabled: Boolean) {
+        preferLocalMode = enabled
+        prefs.edit().putBoolean("prefer_local_mode", enabled).apply()
     }
 
     private fun refreshStreak() {
@@ -473,29 +493,55 @@ class ProgressStore(context: Context) {
         emitTrack("jtool_road", mapOf("lessons" to lessonsDone))
     }
 
-    fun recordWriteSession(ch: String, mistakes: Int) {
+    fun recordWriteSession(ch: String, mistakes: Int, fromMemory: Boolean = true): String {
         val cur = writeBoxMap[ch] ?: WriteRecallState()
-        val nextBox: Int
-        val nextCleans: Int
-        if (mistakes <= 1) {
-            nextBox = (cur.box + 1).coerceAtMost(recallStepsMs.lastIndex)
-            nextCleans = cur.cleans + 1
-        } else if (mistakes >= 3) {
-            nextBox = (cur.box - 2).coerceAtLeast(0)
-            nextCleans = cur.cleans
-            if (autoFlagWeak) flagWeak(ch)
+        val now = System.currentTimeMillis()
+        var nextBox = cur.box
+        var nextCleans = cur.cleans
+        var nextDue = cur.dueMs
+        val msg: String
+        if (fromMemory) {
+            var counted = false
+            if (mistakes <= 1) {
+                if (now >= cur.dueMs) {
+                    nextBox = (cur.box + 1).coerceAtMost(recallStepsMs.lastIndex)
+                    nextDue = now + recallStepsMs[nextBox]
+                    nextCleans = maxOf(cur.cleans + 1, nextBox)
+                    counted = true
+                }
+            } else if (mistakes >= 3) {
+                nextBox = (cur.box - 2).coerceAtLeast(0)
+                nextDue = now
+                if (autoFlagWeak) flagWeak(ch)
+            } else {
+                nextDue = if (cur.dueMs > 0L) minOf(cur.dueMs, now + 6L * 3600_000L) else now + 6L * 3600_000L
+            }
+            val waitMs = (nextDue - now).coerceAtLeast(0L)
+            val waitTxt = when {
+                waitMs < 3600_000L -> "soon"
+                waitMs < 86_400_000L -> "in ${kotlin.math.ceil(waitMs / 3600_000.0).toInt()} h"
+                else -> "in ${kotlin.math.round(waitMs / 86_400_000.0).toInt()} d"
+            }
+            msg = when {
+                mistakes >= 3 -> "Dropped back to recall ${minOf(nextBox, 3)}/3 — coming back soon."
+                mistakes == 2 -> "Not counted this time (2 mistakes)."
+                nextBox >= 3 -> if (counted) "Mastered ✓ (3 clean recalls over time)!" else "Already mastered ✓"
+                counted -> "Clean recall $nextBox/3 · next counts $waitTxt."
+                else -> "Clean! Recall $nextBox/3 already counted — next counts $waitTxt."
+            }
         } else {
-            nextBox = cur.box
-            nextCleans = cur.cleans
+            if (mistakes >= 3 && autoFlagWeak) flagWeak(ch)
+            msg = if (mistakes == 0) "Perfect trace! Try Hint or Blank mode next."
+            else "Traced ($mistakes miss${if (mistakes == 1) "" else "es"}) · try Blank mode for recall credit."
         }
-        val due = System.currentTimeMillis() + recallStepsMs[nextBox]
-        writeBoxMap[ch] = WriteRecallState(nextBox, due, nextCleans, mistakes)
+        writeBoxMap[ch] = WriteRecallState(nextBox, nextDue, nextCleans, mistakes)
         persistWriteBoxes()
-        recordModeActivity("write", if (mistakes <= 1) 12 else 5, 1, isProduction = true)
-        emitTrack("jtool_write", mapOf("char" to ch, "mistakes" to mistakes))
+        recordModeActivity("write", if (mistakes <= 1) 12 else 5, 1, isProduction = fromMemory)
+        emitTrack("jtool_write", mapOf("char" to ch, "mistakes" to mistakes, "fromMemory" to fromMemory))
+        return msg
     }
 
-    fun writeMasteredCount(): Int = writeBoxMap.values.count { it.cleans >= 3 }
+    fun writeMasteredCount(): Int = writeBoxMap.values.count { it.box >= 3 || it.cleans >= 3 }
 
     fun charLevel(ch: String): Int = charMap[ch]?.level ?: 0
     fun isCharDue(ch: String): Boolean {
@@ -525,9 +571,14 @@ class ProgressStore(context: Context) {
         }
         val due = if (rating == 1) now + 10 * 60_000L else now + ivl * 86_400_000L
         cardMap[card.id] = Sm2State(reps, ivl, ease, due, lapses)
-        // Reader sync!
-        if (ivl >= 7) knownWords[card.front] = true else if (rating == 1) knownWords.remove(card.front)
-        if (rating == 1 && autoFlagWeak) flagWeak(card.front)
+        // Reader sync + jcards.js weak clearing!
+        if (ivl >= 7 && rating >= 3) knownWords[card.front] = true else if (rating == 1) knownWords.remove(card.front)
+        if (rating >= 3) {
+            weakWords.remove(card.front)
+            persistIntMap("weak", weakWords)
+        } else if (rating == 1 && autoFlagWeak) {
+            flagWeak(card.front)
+        }
         persistCards(); persistBoolMap("known", knownWords)
         recordModeActivity("cards", if (rating >= 3) 10 else 4, 1, isProduction = false)
         emitTrack("jtool_cards", mapOf("rating" to rating))
@@ -547,8 +598,21 @@ class ProgressStore(context: Context) {
     fun dueQueue(deck: List<FlashcardItem>, limit: Int = 15): List<FlashcardItem> {
         val now = System.currentTimeMillis()
         val due = deck.filter { val s = cardMap[it.id]; s != null && s.dueMs <= now }
+            .sortedWith(compareByDescending<FlashcardItem> { weakWords.containsKey(it.front) }.thenBy { cardMap[it.id]?.dueMs ?: 0L })
         val fresh = deck.filter { cardMap[it.id] == null }
+            .sortedByDescending { if (weakWords.containsKey(it.front)) 1 else 0 }
         return (due + fresh).take(limit)
+    }
+
+    fun nextDueText(deck: List<FlashcardItem>): String {
+        val soon = deck.mapNotNull { cardMap[it.id]?.dueMs }.minOrNull() ?: return ""
+        val diff = soon - System.currentTimeMillis()
+        if (diff <= 0L) return ""
+        return when {
+            diff < 3600_000L -> "in ${maxOf(1, kotlin.math.round(diff / 60_000.0).toInt())} min"
+            diff < 86_400_000L -> "in ${kotlin.math.round(diff / 3600_000.0).toInt()} h"
+            else -> "in ${kotlin.math.round(diff / 86_400_000.0).toInt()} d"
+        }
     }
 
     fun flagWeak(word: String) {
@@ -579,12 +643,52 @@ class ProgressStore(context: Context) {
         emitTrack("jtool_cloze", mapOf("particle" to p, "ok" to correct))
     }
 
-    fun recordTyping(correct: Boolean, targetWord: String) {
+    fun recordTyping(correct: Boolean, targetWord: String, mode: String = "reading") {
         typeTotal++
-        if (correct) typeOk++ else if (autoFlagWeak) flagWeak(targetWord)
+        typeModeTotal[mode] = (typeModeTotal[mode] ?: 0) + 1
+        if (correct) {
+            typeOk++
+            typeModeOk[mode] = (typeModeOk[mode] ?: 0) + 1
+        } else if (autoFlagWeak) {
+            flagWeak(targetWord)
+        }
         persistMeta()
+        persistModeStats()
         recordModeActivity("drills", if (correct) 12 else 2, 1, isProduction = true)
-        emitTrack("jtool_type", mapOf("ok" to correct))
+        emitTrack("jtool_type", mapOf("ok" to correct, "mode" to mode))
+    }
+
+    fun typeModeAccuracy(mode: String): Int {
+        val tot = typeModeTotal[mode] ?: return -1
+        return if (tot == 0) -1 else ((typeModeOk[mode] ?: 0) * 100) / tot
+    }
+
+    /** Exact jweak.js sync: extracts content words from missed MCQs and missed particle sentences. */
+    fun syncWeakFromMistakes(repo: StudyRepository): Int {
+        if (!autoFlagWeak) return 0
+        var added = 0
+        val mcqMap = repo.mcqs.associateBy { it.id }
+        wrongQuizIds.keys.toList().forEach { qid ->
+            val key = "q:$qid"
+            if (weakSeen[key] == true) return@forEach
+            val q = mcqMap[qid] ?: return@forEach
+            weakSeen[key] = true
+            repo.contentWordsForWeak(q.stem + " " + q.options.joinToString(" "), knownWords.keys, 4).forEach { w ->
+                flagWeak(w.surface)
+                added++
+            }
+        }
+        missedClozeJps.keys.toList().forEach { sent ->
+            val key = "s:$sent"
+            if (weakSeen[key] == true) return@forEach
+            weakSeen[key] = true
+            repo.contentWordsForWeak(sent, knownWords.keys, 4).forEach { w ->
+                flagWeak(w.surface)
+                added++
+            }
+        }
+        if (added > 0 || weakSeen.isNotEmpty()) persistBoolMap("weak_seen", weakSeen)
+        return added
     }
 
     fun recordQuizAnswer(id: String, correct: Boolean) {
@@ -601,11 +705,14 @@ class ProgressStore(context: Context) {
     }
 
     fun recordMatchTime(seconds: Int) {
+        matchBoards++
+        val ed = prefs.edit().putInt("match_boards", matchBoards)
         if (bestMatchSec == 0 || seconds < bestMatchSec) {
             bestMatchSec = seconds
-            prefs.edit().putInt("best_match_sec", bestMatchSec).apply()
-            markDirty("czb.jplay.v1")
+            ed.putInt("best_match_sec", bestMatchSec)
         }
+        ed.apply()
+        markDirty("czb.jplay.v1")
         recordModeActivity("drills", 20, 1, isProduction = false)
         emitTrack("jtool_play", mapOf("kind" to "match", "sec" to seconds))
     }
@@ -685,39 +792,190 @@ class ProgressStore(context: Context) {
     }
 
     fun exportBackupJson(): String = JSONObject().apply {
-        put("format", "nihongo-sky-studio-v3")
-        put("xp", xp); put("streak", streak); put("bestStreak", bestStreak)
+        put("format", "nihongo-sky-studio-v4")
+        put("exportedAt", dayFmt.format(Date()))
+        put("xp", xp); put("streak", streak); put("bestStreak", bestStreak); put("lastDay", lastDay)
         put("theme", themeId); put("lessonsDone", lessonsDone)
         put("quizOk", quizOk); put("quizTotal", quizTotal)
         put("typeOk", typeOk); put("typeTotal", typeTotal)
         put("recCount", recCount); put("prodCount", prodCount)
+        put("bestMatchSec", bestMatchSec); put("matchBoards", matchBoards)
+        put("lastChapterIdx", lastChapterIdx); put("lastSectionIdx", lastSectionIdx)
         put("knownWords", JSONArray(knownWords.keys.toList()))
+        put("checkedVocab", JSONArray(checkedVocab.keys.toList()))
+        put("missedClozeJps", JSONArray(missedClozeJps.keys.toList()))
+        put("doneItems", JSONArray(doneItems.keys.toList()))
+        put("bookmarkedItems", JSONArray(bookmarkedItems.keys.toList()))
+        put("wrongQuizIds", JSONArray(wrongQuizIds.keys.toList()))
+        put("weakSeen", JSONArray(weakSeen.keys.toList()))
         put("weakWords", JSONObject().apply { weakWords.forEach { (k, v) -> put(k, v) } })
-        put("exportedAt", dayFmt.format(Date()))
+        put("mixups", JSONObject().apply { mixups.forEach { (k, v) -> put(k, v) } })
+        put("snoozedPairs", JSONObject().apply { snoozedPairs.forEach { (k, v) -> put(k, v) } })
+        put("notes", JSONObject().apply { notesMap.forEach { (k, v) -> put(k, v) } })
+        put("dailyTotal", JSONObject().apply { dailyTotal.forEach { (k, v) -> put(k, v) } })
+        put("dailyRoad", JSONObject().apply { dailyRoad.forEach { (k, v) -> put(k, v) } })
+        put("dailyWrite", JSONObject().apply { dailyWrite.forEach { (k, v) -> put(k, v) } })
+        put("dailyCards", JSONObject().apply { dailyCards.forEach { (k, v) -> put(k, v) } })
+        put("dailyDrills", JSONObject().apply { dailyDrills.forEach { (k, v) -> put(k, v) } })
+        put("chars", JSONObject().apply {
+            charMap.forEach { (k, v) ->
+                put(k, JSONObject().put("lv", v.level).put("due", v.dueMs).put("ease", v.ease.toDouble()).put("seen", v.seen).put("miss", v.misses))
+            }
+        })
+        put("charStats", JSONObject().apply {
+            charStatsTot.keys.forEach { k ->
+                put(k, JSONObject().put("ok", (charStatsOk[k] ?: 0f).toDouble()).put("tot", (charStatsTot[k] ?: 0f).toDouble()))
+            }
+        })
+        put("writeBoxes", JSONObject().apply {
+            writeBoxMap.forEach { (k, v) ->
+                put(k, JSONObject().put("b", v.box).put("d", v.dueMs).put("c", v.cleans).put("m", v.lastMistakes))
+            }
+        })
+        put("cards", JSONObject().apply {
+            cardMap.forEach { (k, v) ->
+                put(k, JSONObject().put("r", v.reps).put("i", v.intervalDays).put("e", v.ease.toDouble()).put("d", v.dueMs).put("l", v.lapses))
+            }
+        })
+        put("mine", JSONArray().apply {
+            mineDeck.values.forEach { put(JSONObject().put("id", it.id).put("f", it.front).put("r", it.reading).put("g", it.gloss)) }
+        })
+        put("particles", JSONObject().apply {
+            particleTotal.keys.forEach { p -> put(p, JSONObject().put("ok", particleOk[p] ?: 0).put("tot", particleTotal[p] ?: 0)) }
+        })
+        put("typeBy", JSONObject().apply {
+            typeModeTotal.keys.forEach { m -> put(m, JSONObject().put("ok", typeModeOk[m] ?: 0).put("tot", typeModeTotal[m] ?: 0)) }
+        })
     }.toString(2)
 
     fun importBackupJson(raw: String): Boolean = runCatching {
         val o = JSONObject(raw)
+        if (!o.has("format") && !o.has("xp") && !o.has("chars") && !o.has("cards")) return false
         if (o.has("xp")) xp = o.optInt("xp", xp)
         if (o.has("streak")) streak = o.optInt("streak", streak)
         if (o.has("bestStreak")) bestStreak = o.optInt("bestStreak", bestStreak)
-        if (o.has("theme")) setTheme(o.optString("theme", themeId))
-        o.optJSONArray("knownWords")?.let { a ->
-            for (i in 0 until a.length()) knownWords[a.getString(i)] = true
-            persistBoolMap("known", knownWords)
+        if (o.has("lastDay")) lastDay = o.optString("lastDay", lastDay)
+        if (o.has("lessonsDone")) lessonsDone = o.optInt("lessonsDone", lessonsDone)
+        if (o.has("quizOk")) quizOk = o.optInt("quizOk", quizOk)
+        if (o.has("quizTotal")) quizTotal = o.optInt("quizTotal", quizTotal)
+        if (o.has("typeOk")) typeOk = o.optInt("typeOk", typeOk)
+        if (o.has("typeTotal")) typeTotal = o.optInt("typeTotal", typeTotal)
+        if (o.has("recCount")) recCount = o.optInt("recCount", recCount)
+        if (o.has("prodCount")) prodCount = o.optInt("prodCount", prodCount)
+        if (o.has("bestMatchSec")) {
+            bestMatchSec = o.optInt("bestMatchSec", bestMatchSec)
+            prefs.edit().putInt("best_match_sec", bestMatchSec).apply()
         }
-        persistMeta(); bump(); true
+        if (o.has("matchBoards")) {
+            matchBoards = o.optInt("matchBoards", matchBoards)
+            prefs.edit().putInt("match_boards", matchBoards).apply()
+        }
+        if (o.has("lastChapterIdx") && o.has("lastSectionIdx")) {
+            saveLastRead(o.optInt("lastChapterIdx", -1), o.optInt("lastSectionIdx", 0))
+        }
+        if (o.has("theme")) setTheme(o.optString("theme", themeId))
+
+        fun importBoolArr(name: String, target: MutableMap<String, Boolean>, prefKey: String) {
+            o.optJSONArray(name)?.let { a ->
+                for (i in 0 until a.length()) target[a.getString(i)] = true
+                persistBoolMap(prefKey, target)
+            }
+        }
+        fun importIntObj(name: String, target: MutableMap<String, Int>, prefKey: String) {
+            o.optJSONObject(name)?.let { j ->
+                j.keys().forEach { k -> target[k] = j.optInt(k, target[k] ?: 0) }
+                persistIntMap(prefKey, target)
+            }
+        }
+
+        importBoolArr("knownWords", knownWords, "known")
+        importBoolArr("checkedVocab", checkedVocab, "checked_vocab")
+        importBoolArr("missedClozeJps", missedClozeJps, "missed_cloze")
+        importBoolArr("doneItems", doneItems, "done_items")
+        importBoolArr("bookmarkedItems", bookmarkedItems, "bookmarked")
+        importBoolArr("wrongQuizIds", wrongQuizIds, "wrong_quiz")
+        importBoolArr("weakSeen", weakSeen, "weak_seen")
+
+        importIntObj("weakWords", weakWords, "weak")
+        importIntObj("mixups", mixups, "mixups")
+        importIntObj("dailyTotal", dailyTotal, "daily_total")
+        importIntObj("dailyRoad", dailyRoad, "daily_road")
+        importIntObj("dailyWrite", dailyWrite, "daily_write")
+        importIntObj("dailyCards", dailyCards, "daily_cards")
+        importIntObj("dailyDrills", dailyDrills, "daily_drills")
+
+        o.optJSONObject("snoozedPairs")?.let { j ->
+            j.keys().forEach { k -> snoozedPairs[k] = j.optLong(k) }
+            persistLongMap("snoozed_pairs", snoozedPairs)
+        }
+        o.optJSONObject("notes")?.let { j ->
+            j.keys().forEach { k -> notesMap[k] = j.optString(k) }
+            val nObj = JSONObject(); notesMap.forEach { (k, v) -> nObj.put(k, v) }
+            prefs.edit().putString("notes", nObj.toString()).apply()
+        }
+        o.optJSONObject("chars")?.let { j ->
+            j.keys().forEach { k ->
+                val v = j.optJSONObject(k) ?: return@forEach
+                charMap[k] = CharMastery(v.optInt("lv"), v.optLong("due"), v.optDouble("ease", 1.0).toFloat(), v.optInt("seen"), v.optInt("miss"))
+            }
+            persistChars()
+        }
+        o.optJSONObject("charStats")?.let { j ->
+            j.keys().forEach { k ->
+                val v = j.optJSONObject(k) ?: return@forEach
+                charStatsOk[k] = v.optDouble("ok", 0.0).toFloat()
+                charStatsTot[k] = v.optDouble("tot", 0.0).toFloat()
+            }
+            persistCharStats()
+        }
+        o.optJSONObject("writeBoxes")?.let { j ->
+            j.keys().forEach { k ->
+                val v = j.optJSONObject(k) ?: return@forEach
+                writeBoxMap[k] = WriteRecallState(v.optInt("b"), v.optLong("d"), v.optInt("c"), v.optInt("m"))
+            }
+            persistWriteBoxes()
+        }
+        o.optJSONObject("cards")?.let { j ->
+            j.keys().forEach { k ->
+                val v = j.optJSONObject(k) ?: return@forEach
+                cardMap[k] = Sm2State(v.optInt("r"), v.optInt("i"), v.optDouble("e", 2.5).toFloat(), v.optLong("d"), v.optInt("l"))
+            }
+            persistCards()
+        }
+        o.optJSONArray("mine")?.let { a ->
+            for (i in 0 until a.length()) {
+                val it = a.optJSONObject(i) ?: continue
+                val id = it.optString("id")
+                if (id.isNotEmpty()) mineDeck[id] = FlashcardItem(id, it.optString("f"), it.optString("r"), it.optString("g"), "mine")
+            }
+            persistMine()
+        }
+        o.optJSONObject("particles")?.let { j ->
+            j.keys().forEach { pt ->
+                val v = j.optJSONObject(pt) ?: return@forEach
+                particleOk[pt] = v.optInt("ok"); particleTotal[pt] = v.optInt("tot")
+            }
+            persistParticles()
+        }
+        o.optJSONObject("typeBy")?.let { j ->
+            j.keys().forEach { m ->
+                val v = j.optJSONObject(m) ?: return@forEach
+                typeModeOk[m] = v.optInt("ok"); typeModeTotal[m] = v.optInt("tot")
+            }
+            persistModeStats()
+        }
+        persistMeta(); persistDays(); bump(); true
     }.getOrDefault(false)
 
     fun resetAll() {
         prefs.edit().clear().apply()
         xp = 0; streak = 0; bestStreak = 0; lastDay = ""; lessonsDone = 0
-        quizOk = 0; quizTotal = 0; typeOk = 0; typeTotal = 0; recCount = 0; prodCount = 0; bestMatchSec = 0
+        quizOk = 0; quizTotal = 0; typeOk = 0; typeTotal = 0; recCount = 0; prodCount = 0; bestMatchSec = 0; matchBoards = 0
         charMap.clear(); writeBoxMap.clear(); cardMap.clear()
         dailyTotal.clear(); dailyRoad.clear(); dailyWrite.clear(); dailyCards.clear(); dailyDrills.clear()
         knownWords.clear(); checkedVocab.clear(); mineDeck.clear(); weakWords.clear()
         mixups.clear(); snoozedPairs.clear(); charStatsOk.clear(); charStatsTot.clear()
-        particleOk.clear(); particleTotal.clear(); missedClozeJps.clear()
+        particleOk.clear(); particleTotal.clear(); typeModeOk.clear(); typeModeTotal.clear(); weakSeen.clear(); missedClozeJps.clear()
         doneItems.clear(); bookmarkedItems.clear(); notesMap.clear(); wrongQuizIds.clear()
         bump()
     }
@@ -805,6 +1063,12 @@ class ProgressStore(context: Context) {
         particleTotal.keys.forEach { p -> o.put(p, JSONObject().put("ok", particleOk[p] ?: 0).put("tot", particleTotal[p] ?: 0)) }
         prefs.edit().putString("particles", o.toString()).apply()
         markDirty("czb.jcloze.v1")
+    }
+    private fun persistModeStats() {
+        val o = JSONObject()
+        typeModeTotal.keys.forEach { m -> o.put(m, JSONObject().put("ok", typeModeOk[m] ?: 0).put("tot", typeModeTotal[m] ?: 0)) }
+        prefs.edit().putString("type_by", o.toString()).apply()
+        markDirty("czb.jtype.v1")
     }
 
     // ------------------------------------------------------------------ CZs4DCache Cloud Merge (1:1 Schema)
@@ -1214,6 +1478,12 @@ class ProgressStore(context: Context) {
                 val v = o.getJSONObject(p); particleOk[p] = v.optInt("ok"); particleTotal[p] = v.optInt("tot")
             }
         } }
+        prefs.getString("type_by", null)?.let { runCatching {
+            val o = JSONObject(it); o.keys().forEach { m ->
+                val v = o.getJSONObject(m); typeModeOk[m] = v.optInt("ok"); typeModeTotal[m] = v.optInt("tot")
+            }
+        } }
+        loadBoolMap("weak_seen", weakSeen)
         prefs.getString("notes", null)?.let { runCatching {
             val o = JSONObject(it); o.keys().forEach { k -> notesMap[k] = o.optString(k) }
         } }

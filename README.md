@@ -3,12 +3,14 @@
 Native **Kotlin + Jetpack Compose** Android study companion for **BAJAP101 (Japanese Level I)**, synced offline-first with **CZs4DCache**.
 
 ## Download APK
-- Latest signed release: [`releases/sekai-v2.1.0.apk`](releases/sekai-v2.1.0.apk) (`13.6 MB`, Android 7.0+ / API 24–35)
+- Latest signed release: [`releases/sekai-v2.3.0.apk`](releases/sekai-v2.3.0.apk) (`13.7 MB`, Android 7.0+ / API 24–35)
+- Direct download (always-latest Google Drive link): [Download Sekai APK](https://drive.google.com/uc?export=download&id=1eoyDpoo-ff6zOKowJPtl_wMzPJ14NSGL)
 
 > Note: If upgrading from an older debug APK, export a JSON backup inside **Progress** first and uninstall the debug build once before installing the signed release APK.
 
 ## Features
-- **Sekai Splash & Sign-In Gate** — Animated `世` brush-stroke opener leading into Google OAuth (PKCE) or Email OTP/magic-link sign-in (with offline continuation).
+- **Sekai Splash & Welcome Choice** — Animated `世` brush-stroke opener leading to a choice to **Use Locally on This Device** (100% offline, persisted) or sign in via Google OAuth (PKCE) / Email OTP (**Have an account?**).
+- **In-App Update Checker** — Checks for newer versions against Google Drive and GitHub via **⋯ Studio Controls**, opening the permanent direct download link.
 - **Roadmap** — Hiragana, Katakana, and 300 Kanji grids with spaced-repetition mastery bars, decay tracking, look-alike **Mix-Up Duels**, and full-screen interactive lessons.
 - **Writing Studio** — 463 KanjiVG stroke-order characters with radical-colored playback, Watch / Trace / Hint / Blank modes, geometric stroke grading, 10-character drills, and audio-to-writing quizzes.
 - **Flashcards** — SM-2 spaced repetition across Words, Kanji, Verbs, Mine, and Weak decks (`JP ↔ EN`), linked directly with Smart furigana.

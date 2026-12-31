@@ -34,6 +34,8 @@ data class FlashcardItem(
     val tag: String,
     val hook: String = "",
     val isKanji: Boolean = false,
+    val on: String = "",
+    val kun: String = "",
 )
 
 data class Sm2State(
@@ -109,6 +111,9 @@ data class MockExam(
     val subtitle: String,
     val durationMin: Int,
     val questionIds: List<String>,
+    val kind: String = "",
+    val totalMarks: Int = questionIds.size,
+    val marksPerQuestion: Int = 1,
 )
 
 data class ExerciseItem(
@@ -153,6 +158,7 @@ data class ClozeQuestion(
     val translation: String,
     val explanation: String,
     val fullJp: String = before + answer + after,
+    val ro: String = "",
 )
 
 data class SentenceBuildQuestion(
@@ -161,6 +167,16 @@ data class SentenceBuildQuestion(
     val bankChunks: List<String>,
     val ro: String,
     val fullJp: String,
+    val chunkRomaji: Map<String, String> = emptyMap(),
+)
+
+data class ListeningQuestion(
+    val kind: String, // wpick | wtype | spick
+    val answer: String,
+    val reading: String,
+    val gloss: String,
+    val options: List<String> = emptyList(),
+    val optRomaji: Map<String, String> = emptyMap(),
 )
 
 data class TypingQuestion(

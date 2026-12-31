@@ -50,15 +50,17 @@ class MainActivity : ComponentActivity() {
             var loggedBookOpen by remember { mutableStateOf(false) }
             var wasSignedIn by remember { mutableStateOf(cloudClient.isSignedIn) }
 
-            val needsSignIn = !cloudClient.isSignedIn && !enteredOffline
+            val needsSignIn = !cloudClient.isSignedIn && !store.preferLocalMode && !enteredOffline
 
-            // If the user explicitly signs out, bring them back to the Sign-In Gate.
+            // If the user explicitly signs out, bring them back to the welcome choice screen.
             LaunchedEffect(cloudClient.isSignedIn) {
                 if (wasSignedIn && !cloudClient.isSignedIn) {
+                    store.savePreferLocalMode(false)
                     enteredOffline = false
                     loggedBookOpen = false
                 }
                 if (cloudClient.isSignedIn) {
+                    store.savePreferLocalMode(false)
                     enteredOffline = false
                 }
                 wasSignedIn = cloudClient.isSignedIn
@@ -97,7 +99,10 @@ class MainActivity : ComponentActivity() {
                             if (showLogin) {
                                 SignInGateScreen(
                                     cloud = cloudClient,
-                                    onContinueOffline = { enteredOffline = true },
+                                    onContinueOffline = {
+                                        store.savePreferLocalMode(true)
+                                        enteredOffline = true
+                                    },
                                     onToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
                                 )
                             } else {
@@ -106,7 +111,10 @@ class MainActivity : ComponentActivity() {
                                     store = store,
                                     speech = speechManager,
                                     cloud = cloudClient,
-                                    onRequestSignIn = { enteredOffline = false },
+                                    onRequestSignIn = {
+                                        store.savePreferLocalMode(false)
+                                        enteredOffline = false
+                                    },
                                 )
                             }
                         }

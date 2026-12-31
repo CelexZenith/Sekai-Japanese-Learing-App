@@ -116,7 +116,8 @@ fun RoadmapScreen(
     // 2. Full-screen Lesson Runner
     val plan = activePlan
     if (plan != null) {
-        BackHandler { activePlan = null }
+        var confirmQuit by remember(plan) { mutableStateOf(false) }
+        BackHandler { confirmQuit = true }
         RoadLessonFullScreen(
             plan = plan,
             repo = repo,
@@ -143,8 +144,26 @@ fun RoadmapScreen(
                 activePlan = null
                 activeSummary = res
             },
-            onClose = { activePlan = null }, // Quitting awards NOTHING!
+            onClose = { confirmQuit = true }, // Quitting awards NOTHING!
         )
+        if (confirmQuit) {
+            AlertDialog(
+                onDismissRequest = { confirmQuit = false },
+                containerColor = p.bgElevated,
+                title = { Text("Exit lesson?", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, color = p.textPrimary) },
+                text = { Text("Progress from this lesson won’t be saved until you finish.", fontFamily = NotoSansJp, color = p.textSecondary) },
+                confirmButton = {
+                    TextButton(onClick = { confirmQuit = false; activePlan = null }) {
+                        Text("Exit", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, color = p.hanko)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmQuit = false }) {
+                        Text("Keep going", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, color = p.accent)
+                    }
+                },
+            )
+        }
         return
     }
 

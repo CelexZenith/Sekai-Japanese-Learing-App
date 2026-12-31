@@ -64,6 +64,23 @@ fun FlashcardsScreen(
     val doneInSession = (totalInitial - queue.size).coerceAtLeast(0)
     val card = queue.firstOrNull()
     val cardScale by animateFloatAsState(if (revealed) 1f else 0.985f, spring(), label = "cardScale")
+    val knownInDeck = fullDeck.count { (store.cardMap[it.id]?.intervalDays ?: 0) >= 7 }
+
+    LaunchedEffect(deckId, repo.loaded) {
+        if (deckId == "weak" && repo.loaded) store.syncWeakFromMistakes(repo)
+    }
+
+    fun speakCard(c: FlashcardItem) {
+        val txt = when {
+            c.isKanji -> c.kun.split("、", ",", " ").firstOrNull { it.isNotBlank() }
+                ?.replace("(", "")?.replace(")", "")?.replace("（", "")?.replace("）", "")
+                ?: c.on.split("、", ",", " ").firstOrNull { it.isNotBlank() }
+                ?: c.front
+            c.reading.isNotEmpty() -> c.reading
+            else -> c.front
+        }
+        onSpeak(txt)
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 112.dp),
@@ -90,43 +107,74 @@ fun FlashcardsScreen(
             Box(Modifier.weight(1f).height(6.dp).clip(RoundedCornerShape(999.dp)).background(p.bgElevated)) {
                 Box(Modifier.fillMaxWidth(if (queue.isEmpty()) 1f else doneInSession.toFloat() / totalInitial).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(p.jade))
             }
-            Text("$doneInSession / $totalInitial", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = p.gold)
+            Text("$doneInSession / $totalInitial · $knownInDeck/${fullDeck.size} known", fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = p.gold)
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth().weight(1f).scale(cardScale).clip(RoundedCornerShape(26.dp))
                 .background(p.bgElevated).border(1.5.dp, p.borderStrong, RoundedCornerShape(26.dp))
-                .clickable(enabled = card != null) { if (!revealed) revealed = true else onSpeak(card!!.front) }
+                .clickable(enabled = card != null) { if (!revealed) { revealed = true; speakCard(card!!) } else speakCard(card!!) }
                 .padding(horizontal = 22.dp, vertical = 24.dp),
             contentAlignment = Alignment.Center,
         ) {
             if (card == null) {
+                val nextDue = remember(fullDeck, _v) { store.nextDueText(fullDeck) }
+                val emptyTitle = when {
+                    deckId == "mine" && store.mineDeck.isEmpty() -> "No custom cards yet"
+                    deckId == "weak" && store.weakWords.isEmpty() -> "No weak words right now"
+                    else -> "Deck caught up!"
+                }
+                val emptySub = when {
+                    deckId == "mine" && store.mineDeck.isEmpty() -> "Tap any word in the Reader or Dictionary, then tap + Card."
+                    deckId == "weak" && store.weakWords.isEmpty() -> "Miss a quiz, particle, or typing question and it shows up here."
+                    nextDue.isNotEmpty() -> "Next review $nextDue · tap +10 New to keep studying."
+                    else -> "Tap +10 New to continue, or switch decks."
+                }
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("済", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 54.sp, color = p.jade)
-                    Text("Deck caught up!", fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary)
-                    Text("Tap +10 New to continue, or switch decks.", fontFamily = NotoSansJp, fontSize = 13.5.sp, color = p.textSecondary, textAlign = TextAlign.Center)
-                    TactileButton("+10 New Cards", { extraLimit += 10 }, containerColor = p.accent, contentColor = p.onAccent)
+                    Text(emptyTitle, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.textPrimary)
+                    Text(emptySub, fontFamily = NotoSansJp, fontSize = 13.5.sp, color = p.textSecondary, textAlign = TextAlign.Center)
+                    if (deckId != "mine" && deckId != "weak" || fullDeck.size > doneInSession) {
+                        TactileButton("+10 New Cards", { extraLimit += 10 }, containerColor = p.accent, contentColor = p.onAccent)
+                    }
                 }
             } else {
+                val showEnFront = !jpToEn && !card.isKanji
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(11.dp)) {
                     StatusPill(card.tag.uppercase(), textColor = p.sakura, bgColor = p.bgCard)
+                    // Front side ONLY (never leaks reading/romaji before reveal!)
                     Text(
-                        text = if (jpToEn) card.front else card.gloss,
+                        text = if (showEnFront) card.gloss else card.front,
                         fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold,
-                        fontSize = when { !jpToEn -> 28.sp; card.front.length == 1 -> 84.sp; card.front.length <= 3 -> 54.sp; else -> 36.sp },
+                        fontSize = when { showEnFront -> 28.sp; card.front.length == 1 -> 84.sp; card.front.length <= 3 -> 54.sp; else -> 36.sp },
                         color = p.textPrimary, textAlign = TextAlign.Center,
                     )
-                    if (jpToEn && card.reading.isNotEmpty()) {
-                        Text(
-                            if (card.reading != card.front) "${card.reading} · ${repo.toRomaji(card.reading)}" else repo.toRomaji(card.front),
-                            fontFamily = NotoSansJp, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = p.sakura, textAlign = TextAlign.Center,
-                        )
-                    }
                     AnimatedVisibility(visible = revealed, enter = fadeIn()) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(Modifier.width(220.dp).height(1.dp).background(p.borderSubtle))
-                            Text(if (jpToEn) card.gloss else "${card.front} (${card.reading})", fontFamily = NotoSerifJp, fontWeight = FontWeight.SemiBold, fontSize = 23.sp, color = p.jade, textAlign = TextAlign.Center)
+                            if (showEnFront) {
+                                Text(card.front, fontFamily = NotoSerifJp, fontWeight = FontWeight.Bold, fontSize = 32.sp, color = p.jade, textAlign = TextAlign.Center)
+                            }
+                            if (card.isKanji) {
+                                val readLine = listOfNotNull(
+                                    card.on.takeIf { it.isNotEmpty() }?.let { "On: $it" },
+                                    card.kun.takeIf { it.isNotEmpty() }?.let { "Kun: $it" },
+                                ).joinToString("   ").ifEmpty { card.reading }
+                                if (readLine.isNotEmpty()) {
+                                    Text(readLine, fontFamily = NotoSansJp, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = p.sakura, textAlign = TextAlign.Center)
+                                }
+                            } else if (card.reading.isNotEmpty()) {
+                                val sameKana = card.reading == card.front
+                                val rom = repo.toRomaji(card.reading)
+                                Text(
+                                    if (sameKana) rom else "${card.reading} · $rom",
+                                    fontFamily = NotoSansJp, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = p.sakura, textAlign = TextAlign.Center,
+                                )
+                            }
+                            if (!showEnFront) {
+                                Text(card.gloss, fontFamily = NotoSerifJp, fontWeight = FontWeight.SemiBold, fontSize = 23.sp, color = p.jade, textAlign = TextAlign.Center)
+                            }
                             if (card.hook.isNotEmpty()) {
                                 Text(card.hook, fontFamily = NotoSansJp, fontSize = 13.5.sp, lineHeight = 18.sp, color = p.textSecondary, textAlign = TextAlign.Center)
                             }
@@ -148,7 +196,7 @@ fun FlashcardsScreen(
                     }
                     Spacer(Modifier.height(2.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatusPill("Listen", textColor = p.accent, bgColor = p.bgCard) { onSpeak(card.front) }
+                        StatusPill("Listen", textColor = p.accent, bgColor = p.bgCard) { speakCard(card) }
                         val firstK = card.front.firstOrNull { repo.strokesMap.containsKey(it.toString()) }?.toString()
                         if (firstK != null) StatusPill("✍ Strokes", textColor = p.sakura, bgColor = p.bgCard) { onWriteChar(firstK) }
                     }
@@ -158,11 +206,12 @@ fun FlashcardsScreen(
 
         if (card != null) {
             if (!revealed) {
-                TactileButton("Show Answer", { revealed = true; onSpeak(card.front) }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 58.dp, fontSize = 15)
+                TactileButton("Show Answer", { revealed = true; speakCard(card) }, Modifier.fillMaxWidth(), p.accent, p.onAccent, height = 58.dp, fontSize = 15)
             } else {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(Triple(1, "Again", p.hanko), Triple(2, "Hard", p.warn), Triple(3, "Good", p.jade), Triple(4, "Easy", p.accent)).forEach { (rating, label, col) ->
                         val ivl = store.previewInterval(card.id, rating)
+                        val wasWeak = store.weakWords.containsKey(card.front)
                         Column(
                             modifier = Modifier
                                 .weight(1f).height(64.dp).clip(RoundedCornerShape(14.dp))
@@ -176,7 +225,13 @@ fun FlashcardsScreen(
                                         rest.add(minOf(3, rest.size), card)
                                         rest
                                     } else queue.drop(1)
-                                    onToast(if (rating == 1) "Requeued in 3 cards · flagged Weak" else "$label ($ivl) · +10 XP")
+                                    onToast(
+                                        when {
+                                            rating == 1 -> "Requeued in 3 cards · flagged Weak"
+                                            rating >= 3 && wasWeak -> "$label ($ivl) · cleared from Weak!"
+                                            else -> "$label ($ivl) · +10 XP"
+                                        }
+                                    )
                                 },
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,

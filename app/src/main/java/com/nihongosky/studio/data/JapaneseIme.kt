@@ -8,7 +8,7 @@ object JapaneseIme {
 
     private val defaultPunct = mapOf(
         "." to "。", "," to "、", "?" to "？", "!" to "！",
-        "-" to "ー", "[" to "「", "]" to "」",
+        "-" to "ー", "~" to "〜", "[" to "「", "]" to "」",
     )
 
     fun foldMacrons(input: String): String {
@@ -43,6 +43,12 @@ object JapaneseIme {
                 i++
                 continue
             }
+            // Book's Hepburn assimilation: m before b/m/p -> ん (zembu, shimbun, jimmei)
+            if (lower == 'm' && i + 1 < src.length && src[i + 1].lowercaseChar() in listOf('b', 'm', 'p')) {
+                out.append('ん')
+                i++
+                continue
+            }
             // Doubled consonant -> っ (except n)
             if (i + 1 < src.length && lower == src[i + 1].lowercaseChar() && lower in 'a'..'z' && lower !in listOf('a', 'i', 'u', 'e', 'o', 'n')) {
                 out.append('っ')
@@ -69,9 +75,9 @@ object JapaneseIme {
                     continue
                 }
             }
-            // Try longest table match: 3, 2, 1
+            // Try longest table match: 4, 3, 2, 1 (supports xtsu / ltsu!)
             var matched = false
-            for (len in 3 downTo 1) {
+            for (len in 4 downTo 1) {
                 if (i + len <= src.length) {
                     val key = src.substring(i, i + len).lowercase()
                     val hit = table[key]

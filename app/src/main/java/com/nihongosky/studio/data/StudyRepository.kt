@@ -28,6 +28,7 @@ class StudyRepository(private val context: Context) {
 
     var particles: List<String> = emptyList()
     var particleTips: Map<String, String> = emptyMap()
+    var matchKanaPool: List<String> = emptyList()
 
     var wordsBySurface: Map<String, WordEntry> = emptyMap()
     var maxWordLen: Int = 16
@@ -137,6 +138,9 @@ class StudyRepository(private val context: Context) {
             val cols = ws.optJSONArray("strokeComponentColors").toStringList()
             if (cols.isNotEmpty()) strokeColorsHex = cols
         }
+        root.optJSONObject("practiceGames")?.let { pg ->
+            matchKanaPool = pg.optJSONArray("matchKanaPool").toStringList()
+        }
     }
 
     private fun loadLexicon() {
@@ -238,6 +242,8 @@ class StudyRepository(private val context: Context) {
                         tag = o.optString("tag"),
                         hook = o.optString("hook"),
                         isKanji = isKanji || o.optBoolean("kanji", false),
+                        on = o.optString("on"),
+                        kun = o.optString("kun"),
                     )
                 )
             }
@@ -254,11 +260,14 @@ class StudyRepository(private val context: Context) {
     private fun loadSentences() {
         val root = readJson("sentences.json")
         val arr = root.optJSONArray("all") ?: root.optJSONArray("extra") ?: return
+        val seen = HashSet<String>(arr.length())
         sentences = buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val jp = o.optString("jp")
+                val jp = o.optString("jp").trim()
                 if (jp.isEmpty()) continue
+                val key = jp.replace(" ", "").replace("　", "")
+                if (!seen.add(key)) continue
                 add(
                     SentenceItem(
                         jp = jp,
@@ -381,13 +390,20 @@ class StudyRepository(private val context: Context) {
                     val resolvedIds = if (ids.isNotEmpty()) ids else mcqs.filter { m ->
                         (topics.isEmpty() || m.topic in topics) && (paperFilter.isEmpty() || m.chapter == paperFilter)
                     }.take(o.optInt("count", 30)).map { it.id }
+                    val kind = o.optString("kind")
+                    val totalMarks = o.optInt("totalMarks", resolvedIds.size)
+                    val mpq = o.optInt("marksPerQuestion", 1)
+                    val dur = o.optInt("durationMinutes", o.optInt("minutes", o.optInt("durationMin", 30)))
                     add(
                         MockExam(
                             id = o.optString("id", "mock-$i"),
                             title = o.optString("title", o.optString("name", "Mock Exam ${i + 1}")),
-                            subtitle = o.optString("desc", o.optString("subtitle", "${resolvedIds.size} Q")),
-                            durationMin = o.optInt("minutes", o.optInt("durationMin", 30)),
+                            subtitle = o.optString("desc", o.optString("subtitle", "$totalMarks marks · ${if (kind.isNotEmpty()) kind else "Mock"}")),
+                            durationMin = dur,
                             questionIds = resolvedIds,
+                            kind = kind,
+                            totalMarks = totalMarks,
+                            marksPerQuestion = mpq,
                         )
                     )
                 }
@@ -433,19 +449,50 @@ class StudyRepository(private val context: Context) {
                 )
             }
         }
-        paperModules = root.optJSONArray("paper_modules").toStringList()
+        val modObj = root.optJSONObject("paper_modules")
+        val modMap = LinkedHashMap<String, String>()
+        if (modObj != null) {
+            val sortedKeys = modObj.keys().asSequence().toList().sortedBy { it.toIntOrNull() ?: 99 }
+            for (k in sortedKeys) modMap[k] = modObj.optString(k)
+        }
+        paperModules = if (modMap.isNotEmpty()) modMap.entries.map { "M${it.key}: ${it.value}" }
+        else root.optJSONArray("paper_modules").toStringList()
+
         paperQuestions = buildList {
             val arr = root.optJSONArray("paper_questions") ?: return@buildList
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val rawMod = o.optString("module", o.optString("mod")).trim()
+                val modLabel = if (modMap.containsKey(rawMod)) "M$rawMod: ${modMap[rawMod]}" else rawMod
+                val exam = o.optString("exam")
+                val sem = o.optString("sem")
+                val slot = o.optString("slot")
+                val qNo = o.optString("qNo").ifEmpty { o.optString("q") }
+                val part = if (!o.isNull("part")) o.optString("part").takeIf { it.isNotEmpty() && it != "null" } else null
+                val isOr = o.optBoolean("or", false)
+                val topic = o.optString("topic", o.optString("subtopic"))
+                val builtLabel = o.optString("label").ifEmpty {
+                    o.optString("title").ifEmpty {
+                        buildString {
+                            val qPart = buildString {
+                                if (qNo.isNotEmpty()) append(if (qNo.startsWith("Q")) qNo else "Q$qNo")
+                                if (!part.isNullOrEmpty()) append(part)
+                                if (isOr) append(" (OR)")
+                            }
+                            val head = listOf(sem, slot, qPart).filter { it.isNotEmpty() }.joinToString(" · ")
+                            append(head.ifEmpty { "Question ${i + 1}" })
+                            if (topic.isNotEmpty()) append(" — $topic")
+                        }
+                    }
+                }
                 add(
                     PaperQuestion(
                         id = o.optString("id", "pq-$i"),
                         paperId = o.optString("paper", o.optString("paperId")),
-                        exam = o.optString("exam"),
-                        module = o.optString("module", o.optString("mod")),
-                        subtopic = o.optString("subtopic", o.optString("topic")),
-                        label = o.optString("label", o.optString("title", "Question ${i + 1}")),
+                        exam = exam,
+                        module = modLabel,
+                        subtopic = topic,
+                        label = builtLabel,
                         marks = o.optInt("marks", 10),
                         questionBlocks = parseBlocks(o.optJSONArray("question_blocks")),
                         solutionBlocks = parseBlocks(o.optJSONArray("solution_blocks")),
@@ -608,7 +655,7 @@ class StudyRepository(private val context: Context) {
     fun lookupPopup(surface: String, fallbackReading: String = "", fallbackGloss: String = ""): PopupData {
         val clean = surface.trim().trim('。', '、', '？', '！', '「', '」', ' ', '・')
         val entry = wordsBySurface[clean]
-            ?: wordsBySurface[clean.removeSuffix("を").removeSuffix("は").removeSuffix("が").removeSuffix("に").removeSuffix("で").removeSuffix("と")]
+            ?: wordsBySurface[clean.removeSuffix("を").removeSuffix("は").removeSuffix("が").removeSuffix("に").removeSuffix("で").removeSuffix("と").removeSuffix("へ").removeSuffix("も").removeSuffix("の")]
         val reading = fallbackReading.ifEmpty { entry?.reading ?: "" }.ifEmpty {
             kanjiMap[clean]?.kun?.ifEmpty { kanjiMap[clean]?.on ?: "" } ?: clean
         }
@@ -1076,89 +1123,243 @@ class StudyRepository(private val context: Context) {
         store: ProgressStore,
     ): List<RoadExercise> = buildRoadLessonPlan(script, store, clicked = focus.firstOrNull())?.queue.orEmpty()
 
+    /**
+     * Exact jcloze.js particle question generator:
+     * Tokenizes each sentence with the DP lexicon tokenizer and ONLY blanks genuine particle tokens
+     * (`tag.startsWith("particle")` at `index > 0`), eliminating fake blanks inside words like にほん/おはよう!
+     */
     fun buildParticleQuestions(count: Int = 10, prioritizedJps: List<String> = emptyList()): List<ClozeQuestion> {
         val targets = particles.ifEmpty { listOf("は", "が", "を", "に", "で", "へ", "も", "と", "の", "か") }
+        val targetSet = targets.toSet()
+        val prioSet = prioritizedJps.map { it.replace(" ", "").replace("　", "") }.toSet()
         val out = mutableListOf<ClozeQuestion>()
-        val prio = sentences.filter { it.jp.replace(" ", "") in prioritizedJps }.take(3)
-        val pool = (prio + sentences.shuffled()).distinctBy { it.jp }
+        val prio = sentences.filter { it.jp.replace(" ", "").replace("　", "") in prioSet }.shuffled().take(3)
+        val rest = sentences.filter { it.jp.replace(" ", "").replace("　", "") !in prioSet }.shuffled()
+        val pool = prio + rest
+        val seen = HashSet<String>()
         for (s in pool) {
             if (out.size >= count) break
-            val jp = s.jp.replace(" ", "")
-            if (jp.length < 6 || jp.length > 28) continue
-            for (p in targets) {
-                val idx = jp.indexOf(p)
-                if (idx in 1 until jp.length - 2) {
-                    val opts = (listOf(p) + targets.filter { it != p }.shuffled().take(3)).shuffled()
-                    out.add(
-                        ClozeQuestion(
-                            before = jp.substring(0, idx),
-                            after = jp.substring(idx + 1),
-                            answer = p,
-                            options = opts,
-                            translation = s.en,
-                            explanation = particleTips[p] ?: "Pay attention to how $p links the surrounding words.",
-                            fullJp = jp,
-                        )
-                    )
-                    break
-                }
+            val jp = s.jp.replace(" ", "").replace("　", "")
+            if (jp.length < 5 || jp.length > 34 || !seen.add(jp)) continue
+            val toks = segment(jp)
+            val slots = toks.indices.filter { i ->
+                val t = toks[i]
+                i > 0 && t.found && t.surface in targetSet && t.tag.lowercase().startsWith("particle")
             }
+            if (slots.isEmpty()) continue
+            val slot = slots.random()
+            val ans = toks[slot].surface
+            val before = toks.subList(0, slot).joinToString("") { it.surface }
+            val after = toks.subList(slot + 1, toks.size).joinToString("") { it.surface }
+            val opts = (listOf(ans) + targets.filter { it != ans }.shuffled().take(3)).shuffled()
+            out.add(
+                ClozeQuestion(
+                    before = before,
+                    after = after,
+                    answer = ans,
+                    options = opts,
+                    translation = s.en,
+                    explanation = particleTips[ans] ?: "Pay attention to how $ans links the surrounding words.",
+                    fullJp = jp,
+                    ro = s.ro,
+                )
+            )
         }
         return out.ifEmpty {
-            listOf(ClozeQuestion("公園", "本を読みます。", "で", listOf("は", "に", "で", "を"), "I read a book at the park.", particleTips["で"] ?: ""))
+            listOf(ClozeQuestion("公園", "本を読みます。", "で", listOf("は", "に", "で", "を"), "I read a book at the park.", particleTips["で"] ?: "", ro = "Kouen de hon o yomimasu."))
         }
     }
 
-    fun buildSentenceQuestions(level: Int = 1, count: Int = 8): List<SentenceBuildQuestion> {
-        val decoyCount = level.coerceIn(1, 3)
-        val valid = sentences.filter { it.en.isNotEmpty() && it.jp.isNotEmpty() }.shuffled()
-        val allChunksPool = sentences.flatMap { s ->
-            if (s.chunks.isNotEmpty()) s.chunks else s.jp.split(" ", "　").filter { it.isNotBlank() }
-        }.filter { it.length in 1..5 }.distinct()
+    /** Exact jplay.js Sentence Builder with level ranges (Easy 3-4, Med 3-5, Hard 4-8) & chunk romaji! */
+    fun buildSentenceQuestions(level: Int = 1, count: Int = 8, missedJps: Set<String> = emptySet()): List<SentenceBuildQuestion> {
+        val decoyCount = when (level) { 1 -> 1; 2 -> 2; else -> 3 }
+        val range = when (level) { 1 -> 3..4; 2 -> 3..5; else -> 4..8 }
+        val attachRe = Regex("^(particle|ending|copula|auxiliary)")
+        val allChunksPool = mutableListOf<String>()
+        val prepared = mutableListOf<Triple<SentenceItem, List<String>, String>>()
 
-        return buildList {
-            for (s in valid) {
-                if (size >= count) break
-                val chunks = if (s.chunks.size >= 2) s.chunks else {
-                    val sp = s.jp.split(" ", "　").filter { it.isNotBlank() && it != "。" }
-                    if (sp.size >= 2) sp else segment(s.jp).map { it.surface }.filter { it !in setOf("。", "、", "！", "？", "「", "」") }
+        for (s in sentences) {
+            if (s.en.isEmpty() || s.jp.isEmpty()) continue
+            val jpClean = s.jp.replace(" ", "").replace("　", "")
+            val rawChunks = when {
+                s.chunks.size >= 2 -> s.chunks.map { it.trimEnd('。', '！', '？', '!', '?') }.filter { it.isNotEmpty() }
+                s.jp.contains(" ") || s.jp.contains("　") -> s.jp.split(" ", "　").map { it.trim().trimEnd('。', '！', '？', '!', '?') }.filter { it.isNotBlank() }
+                else -> {
+                    val toks = segment(jpClean).filter { it.surface !in setOf("。", "！", "？", "「", "」") }
+                    val merged = mutableListOf<String>()
+                    for (t in toks) {
+                        if (merged.isNotEmpty() && (attachRe.containsMatchIn(t.tag.lowercase()) || t.surface == "、")) {
+                            merged[merged.lastIndex] = merged.last() + t.surface
+                        } else merged.add(t.surface)
+                    }
+                    merged
                 }
-                if (chunks.size !in 3..7) continue
-                val decoys = allChunksPool.filter { it !in chunks }.shuffled().take(decoyCount)
-                add(SentenceBuildQuestion(s.en, chunks, (chunks + decoys).shuffled(), s.ro, s.jp.replace(" ", "")))
+            }
+            if (rawChunks.size !in 3..8) continue
+            allChunksPool.addAll(rawChunks.filter { it.length in 1..6 })
+            prepared.add(Triple(s, rawChunks, jpClean))
+        }
+        val distinctPool = allChunksPool.distinct()
+        val lvBank = prepared.filter { it.second.size in range }.ifEmpty { prepared }
+        val prio = lvBank.filter { it.third in missedJps }.shuffled().take(3)
+        val rest = lvBank.filter { it.third !in missedJps }.shuffled()
+        val picked = (prio + rest).take(count)
+
+        return picked.map { (s, chunks, jpClean) ->
+            val decoys = distinctPool.filter { it !in chunks }.shuffled().take(decoyCount)
+            val bank = (chunks + decoys).shuffled()
+            val cRo = bank.associateWith { ch ->
+                val toks = segment(ch)
+                val kana = toks.joinToString("") { tk ->
+                    if (tk.found && tk.reading.isNotEmpty() && tk.kanjiHead.any { isKanji(it) }) tk.reading + tk.okurigana
+                    else if (tk.surface == "は" && tk.tag.lowercase().startsWith("particle")) "wa"
+                    else if (tk.surface == "へ" && tk.tag.lowercase().startsWith("particle")) "e"
+                    else tk.surface
+                }
+                toRomaji(kana).takeIf { it.isNotEmpty() && it.all { c -> c.code <= 127 } }.orEmpty()
+            }
+            SentenceBuildQuestion(s.en, chunks, bank, s.ro, jpClean, cRo)
+        }
+    }
+
+    /** Exact jplay.js Listening round: mixes word MCQ (wpick), dictation (wtype), and sentence MCQ (spick) by level! */
+    fun buildListeningQuestions(level: Int = 1, weakKeys: Set<String> = emptySet()): List<ListeningQuestion> {
+        val plainWords = allWords.filter { w ->
+            w.surface.isNotEmpty() && w.reading.isNotEmpty() && w.surface.length <= 6 &&
+                !w.tag.contains(" of ") && !w.surface.contains(" ") && w.gloss.isNotEmpty() &&
+                !w.tag.lowercase().startsWith("particle") && !w.tag.lowercase().startsWith("ending")
+        }.distinctBy { it.surface }
+
+        val wp = when (level) {
+            1 -> plainWords.filter { w -> w.surface.none { isKanji(it) } && w.surface.length <= 5 }.ifEmpty { plainWords }
+            3 -> plainWords.filter { w -> w.surface.any { isKanji(it) } || w.surface.length >= 4 }.ifEmpty { plainWords }
+            else -> plainWords
+        }
+        val weakFirst = wp.filter { it.surface in weakKeys }.shuffled()
+        val wordPool = (weakFirst + wp.shuffled()).distinctBy { it.surface }
+
+        val sentRange = when (level) { 1 -> 6..14; 2 -> 8..22; else -> 10..34 }
+        val sentPool = sentences.filter { s ->
+            val clean = s.jp.replace(" ", "").replace("　", "")
+            clean.length in sentRange && s.en.isNotEmpty()
+        }.ifEmpty { sentences }.shuffled()
+
+        val plan = when (level) {
+            1 -> listOf("wpick", "wpick", "wpick", "wpick", "wpick", "wpick", "wpick", "wpick", "spick", "spick")
+            2 -> listOf("wpick", "wpick", "wpick", "wpick", "wtype", "wtype", "spick", "spick", "spick", "wpick")
+            else -> listOf("wpick", "wpick", "wtype", "wtype", "wtype", "spick", "spick", "spick", "spick", "wpick")
+        }.shuffled()
+
+        var wi = 0; var si = 0
+        val out = mutableListOf<ListeningQuestion>()
+        for (kind in plan) {
+            if (kind == "spick" && si < sentPool.size) {
+                val s = sentPool[si++]
+                val jp = s.jp.replace(" ", "").replace("　", "")
+                val d = sentPool.filter { it.jp.replace(" ", "").replace("　", "") != jp }
+                    .sortedBy { kotlin.math.abs(it.jp.length - jp.length) + (Math.random() * if (level == 3) 3 else 7) }
+                    .take(3)
+                val opts = (listOf(jp) + d.map { it.jp.replace(" ", "").replace("　", "") }).distinct().shuffled()
+                val roMap = (listOf(jp to s.ro) + d.map { it.jp.replace(" ", "").replace("　", "") to it.ro }).toMap()
+                out.add(ListeningQuestion("spick", jp, jp, s.en, opts, roMap))
+                continue
+            }
+            val w = wordPool.getOrNull(wi++) ?: continue
+            val isHiraReading = w.reading.all { it.code in 0x3041..0x3096 || it == 'ー' }
+            val actualKind = if (kind == "wtype" && !isHiraReading) "wpick" else kind
+            if (actualKind == "wtype") {
+                out.add(ListeningQuestion("wtype", w.surface, w.reading, w.gloss))
+            } else {
+                val hasK = w.surface.any { isKanji(it) }
+                val others = wp.filter { it.surface != w.surface && it.reading != w.reading }
+                val dists = if (level == 1) {
+                    val near = others.filter { kotlin.math.abs(it.surface.length - w.surface.length) <= 1 }.ifEmpty { others }
+                    near.shuffled().take(3)
+                } else {
+                    others.sortedByDescending { o ->
+                        (if (o.surface.length == w.surface.length) 4 else 0) +
+                            (if (o.surface.any { isKanji(it) } == hasK) 2 else 0) +
+                            (if (o.surface.firstOrNull() == w.surface.firstOrNull()) 2 else 0) +
+                            (if (o.reading.firstOrNull() == w.reading.firstOrNull()) 1 else 0) +
+                            Math.random() * 3
+                    }.take(3)
+                }
+                val opts = (listOf(w.surface) + dists.map { it.surface }).distinct().shuffled()
+                val roMap = (listOf(w) + dists).associate { it.surface to toRomaji(it.reading) }
+                out.add(ListeningQuestion("wpick", w.surface, w.reading, w.gloss, opts, roMap))
             }
         }
+        return out
     }
 
+    /** Exact jtype.js Typing questions with real homophone `byReading` candidates + kanji look-alikes! */
     fun buildTypingQuestions(mode: String, weakKeys: Set<String>, count: Int = 10): List<TypingQuestion> {
+        val byReading = HashMap<String, MutableList<String>>()
+        allWords.forEach { w ->
+            if (!w.tag.contains(" of ") && !w.surface.contains(" ") && w.reading.isNotEmpty()) {
+                val rClean = w.reading.map { kataToHira(it) }.joinToString("")
+                val lst = byReading.getOrPut(rClean) { mutableListOf() }
+                if (w.surface !in lst) lst.add(w.surface)
+            }
+        }
         val source = when (mode) {
             "reading", "kanji" -> {
-                val base = allWords.filter { w -> w.surface.any { isKanji(it) } && w.reading.isNotEmpty() && w.gloss.isNotEmpty() }.distinctBy { it.surface }
+                val base = allWords.filter { w ->
+                    w.surface.any { isKanji(it) } && w.reading.length >= 2 && w.gloss.isNotEmpty() && !w.tag.contains(" of ")
+                }.distinctBy { it.surface }
                 val weak = base.filter { it.surface in weakKeys }.shuffled()
                 (weak + base.shuffled()).distinctBy { it.surface }.take(count)
             }
             else -> {
-                val base = wordCards.filter { it.reading.isNotEmpty() && it.gloss.isNotEmpty() }
+                val base = wordCards.filter { it.reading.length >= 2 && it.gloss.isNotEmpty() }
                 val weak = base.filter { it.front in weakKeys }.shuffled()
                 (weak + base.shuffled()).distinctBy { it.id }.take(count)
                     .map { WordEntry(it.front, it.reading, it.gloss, it.tag) }
             }
         }
         return source.map { w ->
+            val rHira = w.reading.map { kataToHira(it) }.joinToString("")
             when (mode) {
-                "reading" -> TypingQuestion("reading", w.surface, w.gloss, w.reading, w.surface)
+                "reading" -> TypingQuestion("reading", w.surface, w.gloss, rHira, w.surface)
                 "kanji" -> {
+                    val cands = mutableListOf<String>()
+                    byReading[rHira]?.forEach { if (it !in cands) cands.add(it) }
+                    if (w.surface !in cands) cands.add(w.surface)
+                    if (rHira !in cands) cands.add(rHira)
                     val firstK = w.surface.firstOrNull { isKanji(it) }?.toString() ?: ""
-                    val simChars = lookalikesFor(firstK, "kanji")
-                    val dists = buildList {
-                        simChars.take(2).forEach { sc -> add(w.surface.replaceFirst(firstK, sc)) }
-                        addAll(allWords.filter { it.surface != w.surface && it.surface.any { c -> isKanji(c) } }.shuffled().take(4).map { it.surface })
-                    }.filter { it != w.surface }.distinct().take(4)
-                    TypingQuestion("kanji", w.gloss, "Type reading → pick kanji form", w.reading, w.surface, (listOf(w.surface) + dists).shuffled())
+                    lookalikesFor(firstK, "kanji").take(2).forEach { sc ->
+                        val swapped = w.surface.replaceFirst(firstK, sc)
+                        if (swapped !in cands) cands.add(swapped)
+                    }
+                    for (other in allWords.filter { it.surface != w.surface && it.surface.any { c -> isKanji(c) } }.shuffled()) {
+                        if (cands.size >= 5) break
+                        if (other.surface !in cands) cands.add(other.surface)
+                    }
+                    val trimmed = cands.take(5).toMutableList()
+                    if (w.surface !in trimmed && trimmed.isNotEmpty()) trimmed[trimmed.lastIndex] = w.surface
+                    TypingQuestion("kanji", w.gloss, "Type reading → pick written form", rHira, w.surface, trimmed.shuffled())
                 }
-                else -> TypingQuestion("kana", w.gloss, "Type the Japanese in romaji or kana", w.reading, w.surface)
+                else -> TypingQuestion("kana", w.gloss, "Type the word in kana (romaji)", rHira, w.surface)
             }
         }
+    }
+
+    /** Exact jweak.js contentWords extractor: skips particles/endings/copula/numbers/single kana. */
+    fun contentWordsForWeak(text: String, knownSet: Set<String>, limit: Int = 6): List<WordEntry> {
+        val skipRe = Regex("^(particle|ending|copula|number|counter|name|suffix)")
+        val seen = HashSet<String>()
+        val out = mutableListOf<WordEntry>()
+        for (tok in segment(text, knownSet)) {
+            if (!tok.found) continue
+            if (skipRe.containsMatchIn(tok.tag.lowercase())) continue
+            val baseEntry = wordsBySurface[tok.baseKey] ?: wordsBySurface[tok.surface] ?: continue
+            if (skipRe.containsMatchIn(baseEntry.tag.lowercase()) || baseEntry.tag.contains(" of ")) continue
+            if (baseEntry.surface.length < 2 && baseEntry.surface.none { isKanji(it) }) continue
+            if (baseEntry.surface in knownSet || !seen.add(baseEntry.surface)) continue
+            out.add(baseEntry)
+            if (out.size >= limit) break
+        }
+        return out
     }
 
     fun buildAudioSlotWords(count: Int = 8): List<Pair<String, String>> {

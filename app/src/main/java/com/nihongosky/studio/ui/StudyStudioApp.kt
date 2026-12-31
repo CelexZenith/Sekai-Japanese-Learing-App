@@ -1,5 +1,8 @@
 package com.nihongosky.studio.ui
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,8 +36,11 @@ fun StudyStudioApp(
     onRequestSignIn: () -> Unit = {},
 ) {
     val p = LocalStudioPalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
+    var updateInfo by remember { mutableStateOf(UpdateInfo(UpdateChecker.currentVersionName(context))) }
+    var checkingUpdate by remember { mutableStateOf(false) }
 
     var activeTab by remember { mutableStateOf(StudioTab.ROAD) }
     var writeChar by remember { mutableStateOf("本") }
@@ -55,6 +61,14 @@ fun StudyStudioApp(
     val openPopup: (String) -> Unit = { surface ->
         popup = repo.lookupPopup(surface)
         cloud.track("jtool_word_popup", mapOf("word" to surface.take(40)))
+    }
+
+    LaunchedEffect(Unit) {
+        if (cloud.isOnline) {
+            val res = UpdateChecker.check(context)
+            updateInfo = res
+            if (res.hasUpdate) toast("Update available: ${res.latestVersion} — open ⋯ to download")
+        }
     }
 
     LaunchedEffect(activeTab) {
@@ -137,6 +151,7 @@ fun StudyStudioApp(
                             repo = repo,
                             store = store,
                             onSpeak = { speech.speak(it, store.speechRate) },
+                            onSpeakRate = { txt, rate -> speech.speak(txt, rate) },
                             onToast = toast,
                         )
                         StudioTab.CODEX -> CodexScreen(
@@ -211,6 +226,26 @@ fun StudyStudioApp(
             cloudSummary = cloud.statusSummary(),
             cloudOnline = cloud.isOnline,
             cloudSignedIn = cloud.isSignedIn,
+            updateStatus = if (checkingUpdate) "Checking for updates…" else updateInfo.statusText,
+            hasUpdate = updateInfo.hasUpdate,
+            onCheckUpdate = {
+                if (updateInfo.hasUpdate) {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateInfo.downloadUrl))) }
+                } else if (!checkingUpdate) {
+                    checkingUpdate = true
+                    scope.launch {
+                        val res = UpdateChecker.check(context)
+                        updateInfo = res
+                        checkingUpdate = false
+                        if (res.statusText.isNotEmpty()) toast(res.statusText)
+                    }
+                }
+            },
+            onDownloadLatestApk = {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.DRIVE_DOWNLOAD_URL))) }
+                    .onFailure { toast("Could not open browser for download.") }
+            },
+            onOpenTtsSettings = { speech.openTtsSettings(context) },
             onSyncNow = {
                 if (!cloud.isSignedIn) {
                     showMoreMenu = false

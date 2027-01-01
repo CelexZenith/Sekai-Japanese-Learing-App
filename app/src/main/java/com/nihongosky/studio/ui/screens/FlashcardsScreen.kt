@@ -40,15 +40,16 @@ fun FlashcardsScreen(
 ) {
     val p = LocalStudioPalette.current
     var deckId by remember { mutableStateOf("words") }
+    var kanjiLevel by remember { mutableStateOf("all") }
     var jpToEn by remember { mutableStateOf(true) }
     var extraLimit by remember { mutableIntStateOf(0) }
     var revealed by remember { mutableStateOf(false) }
 
     val _v = store.version
-    val fullDeck = remember(deckId, repo.loaded, _v) {
+    val fullDeck = remember(deckId, kanjiLevel, repo.loaded, _v) {
         when (deckId) {
             "words" -> repo.wordCards
-            "kanji" -> repo.kanjiCards
+            "kanji" -> if (kanjiLevel == "all") repo.kanjiCards else repo.kanjiCards.filter { it.level == kanjiLevel }
             "verbs" -> repo.verbCards
             "mine" -> store.mineDeck.values.toList()
             else -> store.weakWords.keys.map { k ->
@@ -57,10 +58,10 @@ fun FlashcardsScreen(
             }
         }
     }
-    var queue by remember(deckId, extraLimit, repo.loaded) {
+    var queue by remember(deckId, kanjiLevel, extraLimit, repo.loaded) {
         mutableStateOf(store.dueQueue(fullDeck, 15 + extraLimit))
     }
-    val totalInitial = remember(deckId, extraLimit, repo.loaded) { maxOf(1, queue.size) }
+    val totalInitial = remember(deckId, kanjiLevel, extraLimit, repo.loaded) { maxOf(1, queue.size) }
     val doneInSession = (totalInitial - queue.size).coerceAtLeast(0)
     val card = queue.firstOrNull()
     val cardScale by animateFloatAsState(if (revealed) 1f else 0.985f, spring(), label = "cardScale")
@@ -101,6 +102,20 @@ fun FlashcardsScreen(
             }
             StatusPill(if (jpToEn) "JP → EN" else "EN → JP", textColor = p.sakura) { jpToEn = !jpToEn }
             StatusPill("+10 New", textColor = p.jade) { extraLimit += 10 }
+        }
+
+        if (deckId == "kanji") {
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("all" to "All", "N5" to "N5", "N4" to "N4", "N3" to "N3", "BAJAP101" to "Extra").forEach { (id, lbl) ->
+                    val cnt = if (id == "all") repo.kanjiCards.size else repo.kanjiCards.count { it.level == id }
+                    if (id == "all" || cnt > 0) {
+                        val act = kanjiLevel == id
+                        StatusPill("$lbl ($cnt)", if (act) p.onAccent else p.textSecondary, if (act) p.sakura else p.bgCard, if (act) p.sakura else p.borderSubtle) {
+                            kanjiLevel = id; revealed = false; extraLimit = 0
+                        }
+                    }
+                }
+            }
         }
 
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -66,6 +67,7 @@ fun RoadmapScreen(
     var script by remember { mutableStateOf("hira") }
     var showDakuten by remember { mutableStateOf(false) }
     var kanjiQuery by remember { mutableStateOf("") }
+    var kanjiLevel by remember { mutableStateOf("all") }
 
     var activePlan by remember { mutableStateOf<RoadLessonPlan?>(null) }
     var activeSummary by remember { mutableStateOf<RoadSummary?>(null) }
@@ -77,7 +79,7 @@ fun RoadmapScreen(
     DisposableEffect(Unit) { onDispose { onFullScreenChanged(false) } }
 
     fun launchLesson(clicked: String? = null, review: Boolean = false, confusePair: Pair<String, String>? = null) {
-        val plan = repo.buildRoadLessonPlan(script, store, clicked = clicked, review = review, confusePair = confusePair)
+        val plan = repo.buildRoadLessonPlan(script, store, clicked = clicked, review = review, confusePair = confusePair, levelFilter = kanjiLevel)
         if (plan == null || plan.queue.size < 10) {
             onToast(
                 when {
@@ -182,8 +184,8 @@ fun RoadmapScreen(
 
     // 4. Roadmap Home Screen
     val _v = store.version
-    val activeFlat = remember(script, showDakuten, repo.loaded) {
-        if (script == "kanji") repo.orderedKanji.map { it.ch } else repo.flatKana(script, showDakuten)
+    val activeFlat = remember(script, showDakuten, kanjiLevel, repo.loaded) {
+        if (script == "kanji") repo.kanjiByLevel(kanjiLevel).map { it.ch } else repo.flatKana(script, showDakuten)
     }
     val masteredCount = activeFlat.count { store.charLevel(it) >= 5 }
     val practicedCount = activeFlat.count { store.charLevel(it) > 0 }
@@ -221,6 +223,36 @@ fun RoadmapScreen(
                     height = 48.dp,
                     enabled = activeFlat.isNotEmpty(),
                 )
+                if (script == "kanji") {
+                    val recNext = remember(kanjiLevel, _v, repo.loaded) {
+                        repo.recommendedNextKanji(store, levelFilter = kanjiLevel, limit = 5)
+                    }
+                    if (recNext.isNotEmpty()) {
+                        val recLv = recNext.first().level.ifEmpty { "N5" }
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                "UP NEXT · $recLv BASE BUILDING BLOCKS",
+                                fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 10.sp,
+                                letterSpacing = 0.6.sp, color = p.jade,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                recNext.forEach { k ->
+                                    val sub = if (k.usedInCount >= 2) "${k.ch} · ×${k.usedInCount}" else k.ch
+                                    StatusPill(
+                                        label = sub,
+                                        textColor = p.textPrimary,
+                                        bgColor = p.bgCard,
+                                        borderColor = p.jade.copy(alpha = 0.45f),
+                                        onClick = { launchLesson(clicked = k.ch) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 if (dueChars.isNotEmpty() || totalMixCount > 0) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (totalMixCount > 0) {
@@ -275,6 +307,38 @@ fun RoadmapScreen(
 
         if (script == "kanji") {
             item {
+                val counts = remember(repo.loaded) {
+                    mapOf(
+                        "all" to repo.orderedKanji.size,
+                        "N5" to repo.kanjiByLevel("N5").size,
+                        "N4" to repo.kanjiByLevel("N4").size,
+                        "N3" to repo.kanjiByLevel("N3").size,
+                        "BAJAP101" to repo.kanjiByLevel("BAJAP101").size,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "all" to "All (${counts["all"]})",
+                        "N5" to "N5 (${counts["N5"]})",
+                        "N4" to "N4 (${counts["N4"]})",
+                        "N3" to "N3 (${counts["N3"]})",
+                        "BAJAP101" to "Extra (${counts["BAJAP101"]})",
+                    ).filter { (id, _) -> id == "all" || (counts[id] ?: 0) > 0 }.forEach { (id, label) ->
+                        val act = kanjiLevel == id
+                        StatusPill(
+                            label = label,
+                            textColor = if (act) p.onAccent else p.textSecondary,
+                            bgColor = if (act) p.accent else p.bgCard,
+                            borderColor = if (act) p.accent else p.borderSubtle,
+                            onClick = { kanjiLevel = id },
+                        )
+                    }
+                }
+            }
+            item {
                 OutlinedTextField(
                     value = kanjiQuery,
                     onValueChange = { kanjiQuery = it },
@@ -288,9 +352,9 @@ fun RoadmapScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            val filtered = repo.orderedKanji.filter {
+            val filtered = repo.kanjiByLevel(kanjiLevel).filter {
                 val q = kanjiQuery.trim().lowercase()
-                q.isEmpty() || it.ch.contains(q) || it.meaning.lowercase().contains(q) || it.on.contains(q) || it.kun.contains(q)
+                q.isEmpty() || it.ch.contains(q) || it.meaning.lowercase().contains(q) || it.on.contains(q) || it.kun.contains(q) || it.category.lowercase().contains(q)
             }.chunked(4)
             items(filtered) { row ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

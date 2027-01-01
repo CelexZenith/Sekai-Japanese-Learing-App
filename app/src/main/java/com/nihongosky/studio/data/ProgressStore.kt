@@ -704,6 +704,13 @@ class ProgressStore(context: Context) {
         markDirty("codex_progress_v1")
     }
 
+    fun recordFamilyQuizResult(familyId: String, correct: Int, total: Int) {
+        if (total <= 0) return
+        val xpGain = (correct * 12) + if (correct == total) 15 else 0
+        recordModeActivity("road", xpGain, 1, isProduction = false)
+        emitTrack("jtool_family_quiz", mapOf("family" to familyId, "ok" to correct, "total" to total))
+    }
+
     fun recordMatchTime(seconds: Int) {
         matchBoards++
         val ed = prefs.edit().putInt("match_boards", matchBoards)

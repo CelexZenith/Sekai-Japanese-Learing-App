@@ -36,6 +36,9 @@ class StudyRepository(private val context: Context) {
     var kanjiMap: Map<String, KanjiEntry> = emptyMap()
     var orderedKanji: List<KanjiEntry> = emptyList()
     var strokesMap: Map<String, StrokeGlyph> = emptyMap()
+    var kanjiFamilies: List<KanjiFamily> = emptyList()
+    var familiesByKanji: Map<String, List<KanjiFamily>> = emptyMap()
+    var familyById: Map<String, KanjiFamily> = emptyMap()
 
     var wordCards: List<FlashcardItem> = emptyList()
     var verbCards: List<FlashcardItem> = emptyList()
@@ -61,6 +64,7 @@ class StudyRepository(private val context: Context) {
         loadRules()
         loadLexicon()
         loadStrokes()
+        loadKanjiFamilies()
         loadFlashcards()
         loadSentences()
         loadCurriculum()
@@ -182,6 +186,10 @@ class StudyRepository(private val context: Context) {
                     kun = ko.optString("kun"),
                     hook = ko.optString("h"),
                     strokeCount = ko.optInt("n", 0),
+                    level = ko.optString("lv"),
+                    category = ko.optString("cat"),
+                    usedInCount = ko.optInt("dep", 0),
+                    prerequisites = ko.optJSONArray("req").toStringList(),
                 )
             }
         }
@@ -228,6 +236,116 @@ class StudyRepository(private val context: Context) {
         strokesMap = map
     }
 
+    private fun loadKanjiFamilies() {
+        val root = runCatching { readJson("kanji_families.json") }.getOrNull() ?: return
+        val arr = root.optJSONArray("families") ?: return
+        val fams = ArrayList<KanjiFamily>(arr.length())
+        val byCh = HashMap<String, MutableList<KanjiFamily>>()
+        val byId = HashMap<String, KanjiFamily>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val mArr = o.optJSONArray("members") ?: continue
+            val members = ArrayList<KanjiFamilyMember>(mArr.length())
+            for (j in 0 until mArr.length()) {
+                val mo = mArr.optJSONObject(j) ?: continue
+                val rsArr = mo.optJSONArray("rootStrokes")
+                val rs = buildList {
+                    if (rsArr != null) {
+                        for (k in 0 until rsArr.length()) add(rsArr.optInt(k))
+                    }
+                }
+                members.add(
+                    KanjiFamilyMember(
+                        ch = mo.optString("ch"),
+                        level = mo.optString("lv"),
+                        meaning = mo.optString("meaning"),
+                        shortMeaning = mo.optString("shortMeaning"),
+                        reading = mo.optString("reading"),
+                        speakReading = mo.optString("speakReading"),
+                        on = mo.optString("on"),
+                        kun = mo.optString("kun"),
+                        formula = mo.optString("formula"),
+                        mnemonic = mo.optString("mnemonic"),
+                        rootStrokes = rs,
+                        audioId = mo.optString("audioId"),
+                        narration = mo.optString("narration"),
+                        curated = mo.optBoolean("curated", false),
+                    )
+                )
+            }
+            if (members.size < 2) continue
+            val fam = KanjiFamily(
+                id = o.optString("id"),
+                root = o.optString("root"),
+                title = o.optString("title"),
+                colorHex = o.optString("color", "#D97724"),
+                tagline = o.optString("tagline"),
+                curated = o.optBoolean("curated", false),
+                seedInApp = o.optBoolean("seedInApp", false),
+                members = members,
+            )
+            fams.add(fam)
+            byId[fam.id] = fam
+            members.forEach { m ->
+                byCh.getOrPut(m.ch) { mutableListOf() }.add(fam)
+            }
+            if (fam.seedInApp) {
+                byCh.getOrPut(fam.root) { mutableListOf() }.let { if (fam !in it) it.add(0, fam) }
+            }
+        }
+        kanjiFamilies = fams
+        familyById = byId
+        familiesByKanji = byCh
+    }
+
+    fun buildFamilyQuiz(family: KanjiFamily): List<FamilyQuizQuestion> {
+        val ms = family.members
+        if (ms.size < 2) return emptyList()
+        val out = mutableListOf<FamilyQuizQuestion>()
+        val charOpts = ms.map { it.ch }
+        ms.shuffled().forEachIndexed { idx, m ->
+            val others = charOpts.filter { it != m.ch }.shuffled().take(3)
+            val opts = (listOf(m.ch) + others).shuffled()
+            when (idx % 3) {
+                0 -> out.add(
+                    FamilyQuizQuestion(
+                        prompt = "Which ${family.root} kanji means “${m.shortMeaning}”?",
+                        badge = "MEANING",
+                        options = opts,
+                        answer = m.ch,
+                        speakText = m.speakReading.ifEmpty { m.ch },
+                        explanation = "${m.ch} (${m.reading}) — ${m.formula}. ${m.mnemonic}",
+                    )
+                )
+                1 -> out.add(
+                    FamilyQuizQuestion(
+                        prompt = "Which ${family.root} kanji is built from ${m.formula}?",
+                        badge = "COMPONENT",
+                        options = opts,
+                        answer = m.ch,
+                        speakText = m.speakReading.ifEmpty { m.ch },
+                        explanation = "${m.ch} means “${m.shortMeaning}” (${m.reading}).",
+                    )
+                )
+                else -> {
+                    val readOpts = (listOf(m.shortMeaning) + ms.filter { it.ch != m.ch }.map { it.shortMeaning }.distinct().shuffled().take(3)).shuffled()
+                    out.add(
+                        FamilyQuizQuestion(
+                            prompt = "What does this ${family.root} kanji mean?",
+                            badge = "RECOGNIZE",
+                            displayGlyph = m.ch,
+                            options = readOpts,
+                            answer = m.shortMeaning,
+                            speakText = m.speakReading.ifEmpty { m.ch },
+                            explanation = "${m.ch} (${m.reading}) — ${m.formula}. ${m.mnemonic}",
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     private fun parseCardList(arr: JSONArray?, isKanji: Boolean = false): List<FlashcardItem> {
         if (arr == null) return emptyList()
         return buildList {
@@ -244,6 +362,7 @@ class StudyRepository(private val context: Context) {
                         isKanji = isKanji || o.optBoolean("kanji", false),
                         on = o.optString("on"),
                         kun = o.optString("kun"),
+                        level = o.optString("lv"),
                     )
                 )
             }
@@ -680,10 +799,15 @@ class StudyRepository(private val context: Context) {
         )
     }
 
-    fun strokeChars(group: String): List<String> = when (group) {
+    fun kanjiByLevel(levelFilter: String): List<KanjiEntry> = when (levelFilter) {
+        "N5", "N4", "N3", "BAJAP101" -> orderedKanji.filter { it.level == levelFilter }
+        else -> orderedKanji
+    }
+
+    fun strokeChars(group: String, levelFilter: String = "all"): List<String> = when (group) {
         "hira" -> strokesMap.keys.filter { it.length == 1 && it[0].code in 0x3040..0x309F }
         "kata" -> strokesMap.keys.filter { it.length == 1 && it[0].code in 0x30A0..0x30FF }
-        else -> strokesMap.keys.filter { it.length == 1 && isKanji(it[0]) }
+        else -> kanjiByLevel(levelFilter).map { it.ch }.filter { strokesMap.containsKey(it) }
     }
 
     fun lookalikesFor(ch: String, script: String): List<String> {
@@ -745,8 +869,35 @@ class StudyRepository(private val context: Context) {
     }
 
     /**
-     * Exact focus-set selection from jroad.js chooseFocus():
-     * - LEARN: 2–3 random unmastered letters (2.5× due boost × up to 2.5× weak boost)
+     * Returns the next unmastered kanji prioritized strictly by:
+     * 1. Earliest JLPT level with unmastered kanji (N5 -> N4 -> N3 -> BAJAP101 when levelFilter == "all")
+     * 2. Prerequisites already practiced/mastered first
+     * 3. Building-block base forms (`usedInCount` descending), then simpler stroke count
+     */
+    fun recommendedNextKanji(
+        store: ProgressStore,
+        levelFilter: String = "all",
+        limit: Int = 6,
+    ): List<KanjiEntry> {
+        val levelSeq = if (levelFilter == "all") listOf("N5", "N4", "N3", "BAJAP101") else listOf(levelFilter)
+        val activeEntries = levelSeq.mapNotNull { lv ->
+            kanjiByLevel(lv).filter { store.charLevel(it.ch) < 5 }.takeIf { it.isNotEmpty() }
+        }.firstOrNull() ?: kanjiByLevel(levelFilter)
+        return activeEntries.sortedWith(
+            compareBy<KanjiEntry> { store.charLevel(it.ch) > 0 }
+                .thenByDescending { e ->
+                    e.prerequisites.all { req -> store.charLevel(req) > 0 || !kanjiMap.containsKey(req) }
+                }
+                .thenByDescending { it.usedInCount >= 2 }
+                .thenByDescending { it.usedInCount }
+                .thenBy { it.strokeCount }
+        ).take(limit)
+    }
+
+    /**
+     * Exact focus-set selection from jroad.js chooseFocus(), upgraded for Kanji:
+     * - LEARN (kanji): prioritizes N5 -> N4 -> N3 -> Extra, starting with base building-block
+     *   forms (`usedInCount` desc) and kanji whose component parts are already practiced!
      * - Tile click: clicked letter + 1–2 unlearned neighbors (fallback: other unlearned, then mastered neighbors)
      * - REVIEW: most overdue letters first (top 8), weighted by weakBoost
      */
@@ -755,8 +906,9 @@ class StudyRepository(private val context: Context) {
         store: ProgressStore,
         clicked: String? = null,
         review: Boolean = false,
+        levelFilter: String = "all",
     ): List<String> {
-        val main = if (script == "kanji") orderedKanji.map { it.ch } else flatKana(script, includeDakuten = false)
+        val main = if (script == "kanji") kanjiByLevel(levelFilter).map { it.ch } else flatKana(script, includeDakuten = false)
         val dak = if (script == "kanji") emptyList() else flatKana(script, includeDakuten = true).filter { it !in main }
         val all = main + dak
         if (all.isEmpty()) return emptyList()
@@ -793,6 +945,18 @@ class StudyRepository(private val context: Context) {
                 if (c != clicked && c !in out) out.add(c)
             }
             return out
+        }
+
+        if (script == "kanji") {
+            // Pull overdue/shaky N5+ kanji inside the current frontier so base building blocks come first!
+            val frontier = recommendedNextKanji(store, levelFilter = levelFilter, limit = 6).map { it.ch }
+            if (frontier.isNotEmpty()) {
+                val baseFirst = frontier.take(n)
+                val dueInPool = all.filter { store.isCharDue(it) && it !in baseFirst }
+                return if (dueInPool.isNotEmpty() && Math.random() < 0.35) {
+                    (listOf(dueInPool.first()) + baseFirst).distinct().take(n)
+                } else baseFirst
+            }
         }
 
         val pool = main.filter { store.charLevel(it) < 5 }
@@ -914,6 +1078,7 @@ class StudyRepository(private val context: Context) {
         clicked: String? = null,
         review: Boolean = false,
         confusePair: Pair<String, String>? = null,
+        levelFilter: String = "all",
     ): RoadLessonPlan? {
         val isKanji = script == "kanji"
         val all = if (isKanji) orderedKanji.map { it.ch } else flatKana(script, includeDakuten = true)
@@ -921,7 +1086,7 @@ class StudyRepository(private val context: Context) {
 
         val drill = confusePair != null && confusePair.first in all && confusePair.second in all
         val focus = if (drill) listOf(confusePair!!.first, confusePair.second)
-        else chooseRoadFocus(script, store, clicked, review)
+        else chooseRoadFocus(script, store, clicked, review, levelFilter = levelFilter)
         if (focus.isEmpty()) return null
 
         val swapMap = if (drill) mapOf(confusePair!!.first to confusePair.second, confusePair.second to confusePair.first) else null

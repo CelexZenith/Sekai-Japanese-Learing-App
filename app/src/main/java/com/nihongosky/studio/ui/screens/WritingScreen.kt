@@ -6,6 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -54,6 +55,7 @@ fun WritingScreen(
     initialChar: String,
     onSpeak: (String) -> Unit,
     onToast: (String) -> Unit,
+    onOpenFamily: ((String) -> Unit)? = null,
 ) {
     val p = LocalStudioPalette.current
     val haptics = LocalHapticFeedback.current
@@ -291,9 +293,18 @@ fun WritingScreen(
                     fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = p.textPrimary,
                 )
                 Text(
-                    text = smallDesc ?: if (kjInfo != null) "${kjInfo.on.ifEmpty { "-" }} / ${kjInfo.kun.ifEmpty { "-" }} · $totalStrokes str" else "${repo.toRomaji(currentChar)} · $totalStrokes str",
+                    text = smallDesc ?: if (kjInfo != null) "${if (kjInfo.level.isNotEmpty()) "${kjInfo.level} · " else ""}${kjInfo.on.ifEmpty { "-" }} / ${kjInfo.kun.ifEmpty { "-" }} · $totalStrokes str" else "${repo.toRomaji(currentChar)} · $totalStrokes str",
                     fontFamily = NotoSansJp, fontSize = 12.5.sp, color = p.textSecondary,
                 )
+                val famForChar = remember(currentChar, repo.loaded) { repo.familiesByKanji[currentChar]?.firstOrNull() }
+                if (famForChar != null && onOpenFamily != null && drillMode.isEmpty()) {
+                    Text(
+                        text = "${famForChar.root} Family (${famForChar.title}) →",
+                        fontFamily = NotoSansJp, fontWeight = FontWeight.Bold, fontSize = 11.5.sp,
+                        color = p.sakura,
+                        modifier = Modifier.clickable { onOpenFamily(currentChar) },
+                    )
+                }
             }
             val boxLabel = when {
                 (recall?.box ?: 0) >= 3 || (recall?.cleans ?: 0) >= 3 -> "Mastered"
@@ -573,15 +584,39 @@ private fun CharacterPickerSheet(
 ) {
     val p = LocalStudioPalette.current
     var q by remember { mutableStateOf("") }
-    val list = remember(group, q) {
-        repo.strokeChars(group).filter { ch ->
+    var kanjiLevel by remember { mutableStateOf("all") }
+    val hiraCount = remember(repo.loaded) { repo.strokeChars("hira").size }
+    val kataCount = remember(repo.loaded) { repo.strokeChars("kata").size }
+    val kanjiCount = remember(repo.loaded) { repo.strokeChars("kanji").size }
+    val list = remember(group, kanjiLevel, q, repo.loaded) {
+        repo.strokeChars(group, levelFilter = if (group == "kanji") kanjiLevel else "all").filter { ch ->
             val s = q.trim().lowercase()
             s.isEmpty() || ch.contains(s) || repo.toRomaji(ch).contains(s) || (repo.kanjiMap[ch]?.meaning?.lowercase()?.contains(s) == true)
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bgElevated, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
-        Column(modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp).navigationBarsPadding().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SegmentedPills(listOf("hira" to "Hiragana (81)", "kata" to "Katakana (82)", "kanji" to "Kanji (300)"), group, onChangeGroup)
+        Column(modifier = Modifier.fillMaxWidth().heightIn(max = 540.dp).navigationBarsPadding().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SegmentedPills(listOf("hira" to "Hira ($hiraCount)", "kata" to "Kata ($kataCount)", "kanji" to "Kanji ($kanjiCount)"), group, onChangeGroup)
+            if (group == "kanji") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("all" to "All", "N5" to "N5", "N4" to "N4", "N3" to "N3", "BAJAP101" to "Extra").forEach { (id, lbl) ->
+                        val act = kanjiLevel == id
+                        val cnt = repo.strokeChars("kanji", id).size
+                        if (id == "all" || cnt > 0) {
+                            StatusPill(
+                                label = "$lbl ($cnt)",
+                                textColor = if (act) p.onAccent else p.textSecondary,
+                                bgColor = if (act) p.accent else p.bgCard,
+                                borderColor = if (act) p.accent else p.borderSubtle,
+                                onClick = { kanjiLevel = id },
+                            )
+                        }
+                    }
+                }
+            }
             OutlinedTextField(value = q, onValueChange = { q = it }, leadingIcon = { Icon(Icons.Rounded.Search, null, tint = p.textMuted) }, placeholder = { Text("Filter character or meaning…", fontSize = 13.5.sp, color = p.textMuted) }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
             LazyVerticalGrid(columns = GridCells.Fixed(5), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
                 items(list) { ch ->

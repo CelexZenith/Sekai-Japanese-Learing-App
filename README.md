@@ -3,7 +3,7 @@
 Native **Kotlin + Jetpack Compose** Android study companion for **BAJAP101 (Japanese Level I)**, synced offline-first with **CZs4DCache**.
 
 ## Download APK
-- Latest signed release: [`releases/sekai-v2.3.0.apk`](releases/sekai-v2.3.0.apk) (`13.7 MB`, Android 7.0+ / API 24–35)
+- Latest signed release: [`releases/sekai-v2.4.0.apk`](releases/sekai-v2.4.0.apk) (`19.4 MB`, Android 7.0+ / API 24–35)
 - Direct download (always-latest Google Drive link): [Download Sekai APK](https://drive.google.com/uc?export=download&id=1eoyDpoo-ff6zOKowJPtl_wMzPJ14NSGL)
 
 > Note: If upgrading from an older debug APK, export a JSON backup inside **Progress** first and uninstall the debug build once before installing the signed release APK.
@@ -11,8 +11,8 @@ Native **Kotlin + Jetpack Compose** Android study companion for **BAJAP101 (Japa
 ## Features
 - **Sekai Splash & Welcome Choice** — Animated `世` brush-stroke opener leading to a choice to **Use Locally on This Device** (100% offline, persisted) or sign in via Google OAuth (PKCE) / Email OTP (**Have an account?**).
 - **In-App Update Checker** — Checks for newer versions against Google Drive and GitHub via **⋯ Studio Controls**, opening the permanent direct download link.
-- **Roadmap** — Hiragana, Katakana, and 300 Kanji grids with spaced-repetition mastery bars, decay tracking, look-alike **Mix-Up Duels**, and full-screen interactive lessons.
-- **Writing Studio** — 463 KanjiVG stroke-order characters with radical-colored playback, Watch / Trace / Hint / Blank modes, geometric stroke grading, 10-character drills, and audio-to-writing quizzes.
+- **Roadmap** — Hiragana, Katakana, and **626 N5–N3 kanji** (with smart N5 base building-block progression!) featuring spaced-repetition mastery bars, decay tracking, look-alike **Mix-Up Duels**, and full-screen interactive lessons.
+- **Kanji Studio (`漢 Kanji`)** — 45 KanjiVG radical family trees (22 guided & narrated with **127 bundled offline studio voiceover MP3s**), double-beveled radical-highlighted vector cards, family mini-quizzes, **plus** the full Writing Studio (789 KanjiVG stroke-order glyphs, Watch / Trace / Hint / Blank, 10-char drills, audio-to-writing quizzes), adapting smoothly across all 6 themes.
 - **Flashcards** — SM-2 spaced repetition across Words, Kanji, Verbs, Mine, and Weak decks (`JP ↔ EN`), linked directly with Smart furigana.
 - **Practice** — Particle cloze, Sentence Builder, Listening, Match Pairs, and live Romaji → Kana **Typing IME**, with pinned Easy/Med/Hard and tap-sound controls.
 - **Codex Reader, Dict, Ref & Trials** — Clean inline tappable Japanese prose with `<ruby>` okurigana furigana, 5,638-word dictionary, 31 reference tables, 1,303 MCQs, 9 mock exams, 87 workbook exercises, 11 past papers, and 26-week progress heatmap.

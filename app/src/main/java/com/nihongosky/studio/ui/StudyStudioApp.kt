@@ -44,6 +44,7 @@ fun StudyStudioApp(
 
     var activeTab by remember { mutableStateOf(StudioTab.ROAD) }
     var writeChar by remember { mutableStateOf("本") }
+    var writeOpenNonce by remember { mutableIntStateOf(0) }
     var codexSub by remember { mutableStateOf("reader") }
     var popup by remember { mutableStateOf<PopupData?>(null) }
     var showMoreMenu by remember { mutableStateOf(false) }
@@ -84,6 +85,7 @@ fun StudyStudioApp(
 
     val openWrite: (String) -> Unit = { ch ->
         writeChar = ch
+        writeOpenNonce++
         inFullScreen = false
         activeTab = StudioTab.WRITE
     }
@@ -100,7 +102,7 @@ fun StudyStudioApp(
                     HankoSeal(text = "世", size = 34.dp)
                     val title = when (activeTab) {
                         StudioTab.ROAD -> "Roadmap"
-                        StudioTab.WRITE -> "Writing"
+                        StudioTab.WRITE -> "Kanji Studio"
                         StudioTab.CARDS -> "Flashcards"
                         StudioTab.PLAY -> "Practice"
                         StudioTab.CODEX -> if (codexSub == "stats") "Progress" else if (codexSub == "trials") "Trials" else "Codex"
@@ -133,12 +135,14 @@ fun StudyStudioApp(
                             onOpenPopup = openPopup,
                             onFullScreenChanged = { inFullScreen = it },
                         )
-                        StudioTab.WRITE -> WritingScreen(
+                        StudioTab.WRITE -> KanjiLearningScreen(
                             repo = repo,
                             store = store,
+                            speech = speech,
                             initialChar = writeChar,
-                            onSpeak = { speech.speak(it, store.speechRate) },
+                            openWriteNonce = writeOpenNonce,
                             onToast = toast,
+                            onFullScreenChanged = { inFullScreen = it },
                         )
                         StudioTab.CARDS -> FlashcardsScreen(
                             repo = repo,

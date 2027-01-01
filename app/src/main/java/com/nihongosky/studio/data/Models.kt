@@ -15,6 +15,10 @@ data class KanjiEntry(
     val kun: String,
     val hook: String,
     val strokeCount: Int,
+    val level: String = "",
+    val category: String = "",
+    val usedInCount: Int = 0,
+    val prerequisites: List<String> = emptyList(),
 )
 
 data class StrokePoint(val x: Float, val y: Float)
@@ -36,6 +40,7 @@ data class FlashcardItem(
     val isKanji: Boolean = false,
     val on: String = "",
     val kun: String = "",
+    val level: String = "",
 )
 
 data class Sm2State(
@@ -301,9 +306,47 @@ data class DayReceipt(
     val modesHit: Int, // 0 none, 1 check, 2+ Hanko seal!
 )
 
+data class KanjiFamilyMember(
+    val ch: String,
+    val level: String,
+    val meaning: String,
+    val shortMeaning: String,
+    val reading: String,
+    val speakReading: String,
+    val on: String,
+    val kun: String,
+    val formula: String,
+    val mnemonic: String,
+    val rootStrokes: List<Int>,
+    val audioId: String,
+    val narration: String,
+    val curated: Boolean,
+)
+
+data class KanjiFamily(
+    val id: String,
+    val root: String,
+    val title: String,
+    val colorHex: String,
+    val tagline: String,
+    val curated: Boolean,
+    val seedInApp: Boolean,
+    val members: List<KanjiFamilyMember>,
+)
+
+data class FamilyQuizQuestion(
+    val prompt: String,
+    val badge: String,
+    val displayGlyph: String = "",
+    val options: List<String>,
+    val answer: String,
+    val speakText: String,
+    val explanation: String,
+)
+
 enum class StudioTab(val jp: String, val label: String) {
     ROAD("道", "Road"),
-    WRITE("書", "Write"),
+    WRITE("漢", "Kanji"),
     CARDS("札", "Cards"),
     PLAY("遊", "Play"),
     CODEX("典", "More"),

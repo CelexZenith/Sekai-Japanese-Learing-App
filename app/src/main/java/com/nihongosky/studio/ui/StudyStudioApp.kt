@@ -260,7 +260,11 @@ fun StudyStudioApp(
                 }
             },
             onSelectTheme = { store.setTheme(it) },
-            onCycleRate = { toast("Voice speed: ${String.format("%.2g", store.cycleRate())}×") },
+            onCycleRate = {
+                val r = store.cycleRate()
+                speech.speak("こんにちは", r)
+                toast("Voice speed: ${String.format("%.2g", r)}×")
+            },
             onOpenTrials = { codexSub = "trials"; activeTab = StudioTab.CODEX },
             onOpenProgress = { codexSub = "stats"; activeTab = StudioTab.CODEX },
             onDismiss = { showMoreMenu = false },

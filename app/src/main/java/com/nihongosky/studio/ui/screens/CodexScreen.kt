@@ -177,6 +177,11 @@ private fun ReaderView(
                     store.setScale(if (store.textScale >= 1.49f) 0.85f else store.textScale + 0.15f)
                 }
                 StatusPill("Track: ${store.trackingMode}", textColor = p.textSecondary) { store.cycleTracking() }
+                StatusPill(
+                    label = if (store.soundOnTap) "Tap Sound ON" else "Tap Sound OFF",
+                    textColor = if (store.soundOnTap) p.jade else p.textMuted,
+                    borderColor = if (store.soundOnTap) p.jade.copy(alpha = 0.5f) else p.borderSubtle,
+                ) { store.toggleSoundOnTap() }
             }
         }
         item {
@@ -210,7 +215,7 @@ fun RenderDocBlock(
     val _v = store.version
 
     val handleTap: (String) -> Unit = { word ->
-        onSpeak(word)
+        if (store.soundOnTap) onSpeak(word)
         onOpenPopup(word)
     }
 

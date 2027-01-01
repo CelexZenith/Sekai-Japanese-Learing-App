@@ -2,6 +2,7 @@ package com.nihongosky.studio.data
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
@@ -17,66 +18,145 @@ import java.util.Locale
 class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var tts: TextToSpeech? = TextToSpeech(appContext, this)
-    private var ttsEn: TextToSpeech? = null
-    private var ttsEnReady = false
-    private var pendingEnSpeech: Pair<String, Float>? = null
-    private var player: MediaPlayer? = null
-    private val narratorClipCache = HashMap<String, String?>() // audioId -> asset/file path or null
+    private val speechAudioAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
 
-    var ready: Boolean = false
+    // Single TextToSpeech instance (two competing TTS instances preempt/disconnect ja-JP on many Android devices!)
+    private var tts: TextToSpeech? = null
+    private var currentLang: Locale? = null
+    private var pendingUtterance: Triple<String, Float, Locale>? = null // (text, rate, lang)
+    private var pendingIsNarration: Boolean = false
+    private var initializing = false
+    private var player: MediaPlayer? = null
+    private val narratorClipCache = HashMap<String, String?>()
+
+    var ready by mutableStateOf(false)
         private set
-    var hasJapaneseVoice: Boolean = false
+    var hasJapaneseVoice by mutableStateOf(false)
         private set
     var isNarrating by mutableStateOf(false)
         private set
     var activeAudioId by mutableStateOf("")
         private set
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            val res = tts?.setLanguage(Locale.JAPANESE)
-            ready = true
-            hasJapaneseVoice = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
-        }
+    init {
+        initTts()
     }
 
-    private fun ensureEnglishTts() {
-        if (ttsEn != null) return
-        ttsEn = TextToSpeech(appContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsEn?.language = Locale.US
-                ttsEn?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
-                        mainHandler.post {
-                            if (utteranceId?.startsWith("narr_") == true) {
-                                isNarrating = false
-                                activeAudioId = ""
-                            }
-                        }
-                    }
+    private fun initTts() {
+        if (initializing) return
+        initializing = true
+        ready = false
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
+        tts = runCatching { TextToSpeech(appContext, this) }.getOrNull()
+        if (tts == null) initializing = false
+    }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        mainHandler.post {
-                            isNarrating = false
-                            activeAudioId = ""
-                        }
+    override fun onInit(status: Int) {
+        initializing = false
+        if (status != TextToSpeech.SUCCESS) {
+            mainHandler.post {
+                ready = false
+                hasJapaneseVoice = false
+            }
+            return
+        }
+        val engine = tts ?: return
+        runCatching { engine.setAudioAttributes(speechAudioAttrs) }
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId?.startsWith("narr_") == true) {
+                    mainHandler.post {
+                        isNarrating = false
+                        activeAudioId = ""
                     }
-                })
-                ttsEnReady = true
-                pendingEnSpeech?.let { (txt, rate) ->
-                    pendingEnSpeech = null
-                    speakEnglishInternal(txt, rate)
                 }
             }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                if (utteranceId?.startsWith("narr_") == true) {
+                    mainHandler.post {
+                        isNarrating = false
+                        activeAudioId = ""
+                    }
+                }
+            }
+        })
+        val jaRes = runCatching { engine.setLanguage(Locale.JAPANESE) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        val hasJa = jaRes != TextToSpeech.LANG_MISSING_DATA && jaRes != TextToSpeech.LANG_NOT_SUPPORTED
+        currentLang = Locale.JAPANESE
+        mainHandler.post {
+            ready = true
+            hasJapaneseVoice = hasJa
+        }
+        pendingUtterance?.let { (txt, rate, lang) ->
+            val wasNarr = pendingIsNarration
+            pendingUtterance = null
+            pendingIsNarration = false
+            speakWithEngine(txt, rate, lang, isNarration = wasNarr, allowReinit = false)
         }
     }
 
-    private fun speakEnglishInternal(text: String, rate: Float) {
-        ttsEn?.setSpeechRate(rate.coerceIn(0.7f, 1.3f))
-        ttsEn?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "narr_${System.currentTimeMillis()}")
+    fun refresh() {
+        if (tts == null || !ready) {
+            initTts()
+            return
+        }
+        val res = runCatching { tts?.isLanguageAvailable(Locale.JAPANESE) ?: TextToSpeech.LANG_NOT_SUPPORTED }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (res == TextToSpeech.ERROR) {
+            initTts()
+            return
+        }
+        val hasJa = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+        mainHandler.post { hasJapaneseVoice = hasJa }
+    }
+
+    private fun ensureLang(engine: TextToSpeech, target: Locale) {
+        if (currentLang?.language == target.language) return
+        val res = runCatching { engine.setLanguage(target) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
+            currentLang = target
+        } else if (target == Locale.JAPANESE) {
+            currentLang = target
+        }
+    }
+
+    private fun speakWithEngine(
+        text: String,
+        rate: Float,
+        lang: Locale,
+        isNarration: Boolean,
+        allowReinit: Boolean = true,
+    ) {
+        val engine = tts
+        if (engine == null || !ready) {
+            pendingUtterance = Triple(text, rate, lang)
+            pendingIsNarration = isNarration
+            initTts()
+            return
+        }
+        runCatching { engine.setAudioAttributes(speechAudioAttrs) }
+        ensureLang(engine, lang)
+        runCatching { engine.setSpeechRate(rate.coerceIn(0.5f, 1.5f)) }
+        val uid = "${if (isNarration) "narr" else "jp"}_${System.currentTimeMillis()}"
+        val code = runCatching {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, uid)
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (code != TextToSpeech.SUCCESS && allowReinit) {
+            pendingUtterance = Triple(text, rate, lang)
+            pendingIsNarration = isNarration
+            initTts()
+        } else if (code != TextToSpeech.SUCCESS && isNarration) {
+            mainHandler.post { isNarrating = false; activeAudioId = "" }
+        }
     }
 
     private fun cleanForSpeech(text: String): String = text
@@ -98,6 +178,7 @@ class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
         return runCatching {
             stopClip()
             val mp = MediaPlayer()
+            mp.setAudioAttributes(speechAudioAttrs)
             when {
                 localFile.exists() && localFile.length() > 0L -> mp.setDataSource(localFile.absolutePath)
                 else -> {
@@ -152,8 +233,11 @@ class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
 
     fun stopNarration() {
         stopClip()
-        runCatching { ttsEn?.stop() }
-        pendingEnSpeech = null
+        if (isNarrating) {
+            runCatching { tts?.stop() }
+        }
+        pendingUtterance = null
+        pendingIsNarration = false
         mainHandler.post {
             isNarrating = false
             activeAudioId = ""
@@ -170,17 +254,14 @@ class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
             mainHandler.post { isNarrating = false; activeAudioId = "" }
             return
         }
-        if (!ready) return
         stopClip()
-        runCatching { ttsEn?.stop() }
         mainHandler.post { isNarrating = false; activeAudioId = "" }
-        tts?.setSpeechRate(safeRate)
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "jp_${System.currentTimeMillis()}")
+        speakWithEngine(clean, safeRate, Locale.JAPANESE, isNarration = false)
     }
 
     /**
      * Plays studio-generated narrator voiceover (`audio/narrator/<audioId>.{mp3,wav}`) if bundled/cached,
-     * otherwise seamlessly speaks the mnemonic story using a dedicated on-device English TTS voice.
+     * otherwise reuses the single TextToSpeech instance switched to `Locale.US` (never spawning a competing TTS engine).
      */
     fun narrate(audioId: String, fallbackEnglish: String, fallbackJapanese: String = "", rate: Float = 0.95f) {
         stopNarration()
@@ -189,6 +270,7 @@ class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
         if (clip != null) {
             val started = runCatching {
                 val mp = MediaPlayer()
+                mp.setAudioAttributes(speechAudioAttrs)
                 if (clip.startsWith("file:")) {
                     mp.setDataSource(clip.removePrefix("file:"))
                 } else {
@@ -210,19 +292,13 @@ class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
             }.getOrDefault(false)
             if (started) return
         }
-        // On-device fallback narration (never silent even without bundled clips!)
         val text = fallbackEnglish.trim()
         if (text.isEmpty()) {
             if (fallbackJapanese.isNotEmpty()) speak(fallbackJapanese, rate)
             return
         }
         mainHandler.post { isNarrating = true; activeAudioId = key }
-        ensureEnglishTts()
-        if (ttsEnReady) {
-            speakEnglishInternal(text, rate)
-        } else {
-            pendingEnSpeech = text to rate
-        }
+        speakWithEngine(text, rate.coerceIn(0.7f, 1.3f), Locale.US, isNarration = true)
     }
 
     fun openTtsSettings(context: Context) {
@@ -232,11 +308,12 @@ class SpeechManager(context: Context) : TextToSpeech.OnInitListener {
 
     fun shutdown() {
         stopClip()
-        tts?.stop()
-        tts?.shutdown()
+        pendingUtterance = null
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
         tts = null
-        ttsEn?.stop()
-        ttsEn?.shutdown()
-        ttsEn = null
+        ready = false
     }
 }

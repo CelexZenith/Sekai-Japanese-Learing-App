@@ -3,7 +3,7 @@
 Native **Kotlin + Jetpack Compose** Android study companion for **BAJAP101 (Japanese Level I)**, synced offline-first with **CZs4DCache**.
 
 ## Download APK
-- Latest signed release: [`releases/sekai-v2.4.0.apk`](releases/sekai-v2.4.0.apk) (`19.4 MB`, Android 7.0+ / API 24–35)
+- Latest signed release: [`releases/sekai-v2.4.1.apk`](releases/sekai-v2.4.1.apk) (`19.4 MB`, Android 7.0+ / API 24–35)
 - Direct download (always-latest Google Drive link): [Download Sekai APK](https://drive.google.com/uc?export=download&id=1eoyDpoo-ff6zOKowJPtl_wMzPJ14NSGL)
 
 > Note: If upgrading from an older debug APK, export a JSON backup inside **Progress** first and uninstall the debug build once before installing the signed release APK.

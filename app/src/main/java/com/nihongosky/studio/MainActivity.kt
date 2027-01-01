@@ -141,6 +141,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         if (::cloudClient.isInitialized) cloudClient.onForeground()
+        if (::speechManager.isInitialized) speechManager.refresh()
     }
 
     override fun onStop() {
